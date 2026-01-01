@@ -10,8 +10,8 @@ A single CDP WebSocket proxy calling `Fetch.enable` fails in production for two 
 
 | Component | Port (Default) | Enforces | Why Here |
 |---|---|---|---|
-| **CDP WebSocket + `/json/*` Proxy** (`src/cdp_proxy.rs`) | `http://127.0.0.1:9222` & `ws://127.0.0.1:9222` | Rewrites `GET /json/version`, `/json/list`, and `/json` `webSocketDebuggerUrl` to the proxy address; gates CDP escape methods (`Network.getAllCookies`, `Storage.getCookies`, `DOM.setFileInputFiles`, `Browser.setDownloadBehavior`), policy-controlled script methods, and nested `Target.sendMessageToTarget` payloads; assigns monotonic `conn_id` for passive `(conn_id, session_id, id)` AXTree / DOMSnapshot correlation and taint gating with **zero** `Fetch.enable` or synthetic CDP RPC injection. | Sees tabs, OOPIFs, workers, AXTree/DOMSnapshot replies, and CDP commands while remaining 100% compatible with Playwright `page.route()`. |
-| **HTTP/CONNECT Egress Proxy** (`src/egress_proxy.rs`) | `http://127.0.0.1:8888` (via Chromium `--proxy-server` + `--proxy-bypass-list=<-loopback>`) | Strict RFC 3986 URL & `CONNECT` authority pre-validation; single-lookup post-DNS 22-CIDR + unconditional self-port SSRF blocking with `SocketAddr`-pinned TCP dialing; `allowed_origins` and pair-scoped OAuth enforcement; pre-connect bounded `4 MiB` body collection on non-WebSocket HTTP requests for taint and multi-encoding canary scanning before `TcpStream::connect`; passive plain-HTTP `on_response` token observation. | Intercepts every TCP socket (main frames, redirects, XHR, WebSockets, OOPIFs, pre-existing Service Workers) after a single DNS resolution before `TcpStream::connect`. |
+| **CDP WebSocket + `/json/*` Proxy** (`src/cdp_proxy.rs`) | `http://127.0.0.1:9222` & `ws://127.0.0.1:9222` | Rewrites `GET /json/version`, `/json/list`, and `/json` `webSocketDebuggerUrl` using `--cdp-public-host` or strictly validated `Host` headers on `0.0.0.0`/`[::]` binds (sending `Host: localhost:<port>` to non-IP upstreams); gates CDP escape methods (`Network.getAllCookies`, `Storage.getCookies`, `DOM.setFileInputFiles`, `Browser.setDownloadBehavior`), policy-controlled script methods, and nested `Target.sendMessageToTarget` payloads; assigns monotonic `conn_id` for passive `(conn_id, session_id, id)` AXTree / DOMSnapshot correlation and taint gating with **zero** `Fetch.enable` or synthetic CDP RPC injection. | Sees tabs, OOPIFs, workers, AXTree/DOMSnapshot replies, and CDP commands while remaining 100% compatible with Playwright `page.route()` and Docker sidecar networking. |
+| **HTTP/CONNECT Egress Proxy** (`src/egress_proxy.rs`) | `http://127.0.0.1:8888` (via Chromium `--proxy-server` + `--proxy-bypass-list=<-loopback>`) | Strict RFC 3986 URL & `CONNECT` authority pre-validation; single-lookup post-DNS 22-CIDR + unconditional self-port (including loopback upstream CDP) SSRF blocking with `SocketAddr`-pinned TCP dialing (with all `--resolve` overrides still routed through unmodified `validate_resolved_addrs`); `allowed_origins` and pair-scoped OAuth enforcement; pre-connect bounded `4 MiB` body collection on non-WebSocket HTTP requests for taint and multi-encoding canary scanning before `TcpStream::connect`; passive plain-HTTP `on_response` token observation. | Intercepts every TCP socket (main frames, redirects, XHR, WebSockets, OOPIFs, pre-existing Service Workers) after a single DNS resolution before `TcpStream::connect`. |
 
 ---
 
@@ -24,10 +24,10 @@ A single shared `Arc<SessionFirewall>` (`src/taint_engine.rs`) implements both `
    - Tracks `OriginTier` (`TrustedSensitive`, `LocalInternal`, `TrustedPublic`, `UntrustedExternal`), `taint_flags: u32` (`TAINT_FLAG_READ_UNTRUSTED`, `TAINT_FLAG_READ_UGC`, `TAINT_FLAG_OBSERVED_SENSITIVE`, `TAINT_FLAG_WRITTEN_SAME_ORIGIN`), 16-entry non-evicting provenance table, read-vs-write verb state (distinguishing clean same-origin writes from same-origin UGC-to-write `TaintedSameOriginUgcWrite`), and read-only CDN/OAuth subresource exemptions.
    - **Temporal convention (`t = 0`):** Strong-past (DejaVu / MFOTL): no context is pre-tainted at `t = 0`; `Once` taint flags and `overflow` grow monotonically.
    - **Fail-closed capacity saturation:** Exceeding `MAX_CTX` (4), `MAX_TABS` (16), or `MAX_PROV` (16 distinct tainting origins) permanently latches `overflow = true` and returns `Deny(CapacityExhausted)` with zero LRU/FIFO eviction.
-   - **Multi-context egress attribution (DD-04):** Optional `Proxy-Authorization` (`BrowseSieve ctx=<id>`, `Bearer ctx:<id>`, or `Basic`) targets an isolated BrowserContext; untagged `--proxy-server` sockets apply conservative active-context taint join. Headless M2 fails closed on `TaintAction::Prompt` and `TaintAction::Webhook` until Milestone 3 (BS-013).
-2. **Formal Verification & Anti-Vacuity Gate (`src/taint_engine.rs`, `scripts/kani_gate.py`, `.github/workflows/kani.yml`):**
+   - **Multi-context egress attribution:** Optional `Proxy-Authorization` (`BrowseSieve ctx=<id>`, `Bearer ctx:<id>`, or `Basic`) targets an isolated BrowserContext; untagged `--proxy-server` sockets apply conservative active-context taint join. `TaintAction::Prompt` always fails closed to preserve MCP stdio framing; `TaintAction::Webhook` delegates asynchronously to `WebhookClient` when enabled (and fails closed when disabled).
+2. **Formal Verification & Anti-Vacuity Gate (`src/taint_engine.rs`, `scripts/kani_gate.py`, `.github/workflows/ci.yml`):**
    - Four `#[cfg(kani)]` proof harnesses (`prove_context_non_interference`, `prove_fail_closed_capacity_overflow`, `prove_bounded_trace_equivalence`, `prove_inductive_rep_invariant_and_t0_recurrence`) verified against an independent zero-shared-code declarative oracle (`evaluate_trace_oracle`), with `[package.metadata.kani.flags] default-unwind = "1"`, explicit `#[kani::unwind(N)]` bounds, `kani::cover!` on every verdict branch, and compile-gated KaPilot vacuity probes (`#[cfg(vacuity_probe)] assert!(false);`).
-   - `scripts/kani_gate.py` enforces `VERIFICATION:- SUCCESSFUL`, `N == M >= 1` satisfied covers, zero `UNSATISFIABLE`/`UNREACHABLE`/`UNDETERMINED`/unwinding errors, and failing vacuity probes.
+   - `scripts/kani_gate.py` enforces `VERIFICATION:- SUCCESSFUL`, `N == M >= 1` satisfied covers, zero `UNSATISFIABLE`/`UNREACHABLE`/`UNDETERMINED`/unwinding errors, and failing vacuity probes (never disabling unwinding or default checks).
    - `tests/taint_proptest.rs` complements bounded Kani proofs with `>= 5,500` randomized shrinking differential property tests offline.
 3. **Zero-Dependency Six-Encoding Canary Scanner (`src/canary.rs`):**
    - Tracks up to 16 fixed-capacity secrets (`seed_canaries` plus cookies/tokens passively observed on `TrustedSensitive` HTTP responses and AXTree replies) tagged with `source_origin` so same-origin `Cookie`/CSRF traffic never false-positives.
@@ -39,9 +39,46 @@ A single shared `Arc<SessionFirewall>` (`src/taint_engine.rs`) implements both `
 
 ---
 
-## 3. Target Policy Format (`browsesieve.yaml`, v1)
+## 3. Milestone 3: Packaging, Self-Test, Sidecar & Optional Async Webhook
 
-Every section uses strict fail-closed validation (`#[serde(deny_unknown_fields)]`, `version == 1`). Loopback entries in `ssrf.allow_hosts` MUST pin an explicit numeric port (`1..=65535`); proxy self-ports (`egress_listen` / `cdp_listen`) are unconditionally denied even if allowlisted.
+1. **Optional Async HTTP/1.1 Webhook Hook (`src/webhook.rs`, BS-013):**
+   - Built directly on locked `hyper 1.13.1` + `tokio::time::timeout` with **zero** new Rust crates (no TLS or ML crates in the core binary).
+   - `SessionFirewall` implements default-delegating async hooks (`EgressHook::on_request_async`, `EgressHook::on_connect_async`, `CdpHook::on_client_command_async`) that acquire and **drop `std::sync::Mutex<FirewallState>` before `.await`** so slow webhooks never block concurrent proxy traffic.
+   - **Deterministic blocks are never delegated:** SSRF, canary leaks, capacity exhaustion, oversized tainted queries, tainted script evaluation, and blocked CDP escape methods always deny immediately without consulting any webhook.
+   - **TLS-Sidecar Requirement:** `webhook.url` MUST use plain `http://`. Any `https://` URL fails closed at config validation with an actionable error directing operators to route remote HTTPS classifiers (`StackOneHQ/defender`, `BrowseSafe-Guard`, `Northstar 4B`) through a local `http://` TLS sidecar (e.g. Envoy, Caddy, or stunnel).
+   - **Fail-Closed Transport Hardening:** Rejects userinfo URLs, missing/invalid `bearer_token_env` values, static + post-DNS + dynamically registered proxy self-port targets (preventing recursion loops), any `30x` redirect (never followed), non-`200` status codes, response bodies exceeding `max_response_bytes` (`256..=65536`), timeouts (`50..=30000` ms), and malformed/ambiguous JSON.
+   - **Strictly Redacted Wire Schema (`POST` `application/json`, `schema_version: 1`):**
+     ```json
+     {
+       "schema_version": 1,
+       "component": "egress",
+       "reason": "tainted_cross_origin_write",
+       "method": "POST",
+       "target_origin": "http://trusted-mail.test:8080",
+       "target_host": "trusted-mail.test",
+       "target_port": 8080,
+       "target_tier": "trusted_sensitive",
+       "taint_flags": 1,
+       "is_ugc_path": false
+     }
+     ```
+     Response contract: HTTP `200` with `{"decision": "allow"}` or `{"decision": "deny", "reason": "optional_machine_reason"}`. Request bodies, URL paths, query strings, headers, cookies, and canaries are never representable on the wire.
+2. **Built-In Red-Team Self-Test (`src/redteam.rs`, `browsesieve test [--json]`, BS-012):**
+   - Runs entirely in-process over ephemeral loopback sockets (`<1 s`, zero browser/network dependencies, works inside `gcr.io/distroless/cc-debian12:nonroot` with `--network none`) exercising real `EgressProxy`, `CdpProxy`, and `SessionFirewall` against CometJacking, PleaseFix, and WebPromptTrap. Exits `0` iff `3/3` cases block with zero leaks.
+   - Complemented by the live offline headless Chromium E2E suite (`tests/m3_e2e_redteam.test.mjs`), which drives compiled `target/release/browsesieve` with SSRF-validated `--resolve` rules against unmodified `fixtures/server.mjs` (3/3 exploits blocked + 5/5 SPA workflows passing).
+3. **Zero-Dependency Node 22 CLI Wrapper (`cli/`, BS-011):**
+   - `cli/package.json` (`type: module`, `engines.node >=22.0.0`, zero npm runtime dependencies), `cli/bin/browsesieve.mjs`, and `cli/lib/runner.mjs`.
+   - Resolves the binary (`BROWSESIEVE_BIN` -> `target/release/browsesieve` -> `target/debug/browsesieve` -> `PATH`) and Chromium (`BROWSESIEVE_CHROMIUM_BIN` -> Playwright -> `PATH`), allocates distinct ephemeral ports, launches Chromium with `--proxy-server` + unconditional `--proxy-bypass-list=<-loopback>`, spawns `browsesieve run --profile playwright --log-format jsonl` (unless `--config` is passed), waits on `browsesieve_ready` on `stderr`, injects `--cdp-endpoint` (plus `BROWSESIEVE_CDP_ENDPOINT` and `BROWSESIEVE_EGRESS_PROXY`), keeps `stdout` 100% pure for child MCP JSON-RPC stdio, formats color-coded audit events to `stderr`, and tears down child, proxy, and Chromium cleanly on exit/`SIGINT`/`SIGTERM`.
+4. **Distroless Sidecar & Compose Isolation (`Dockerfile`, `docker-compose.yml`, `docker/`):**
+   - Multi-stage `rust:1.85-bookworm` -> `gcr.io/distroless/cc-debian12:nonroot` (`<30 MB` target, non-root UID `65532`, `ENTRYPOINT ["/usr/local/bin/browsesieve"]`).
+   - Root `docker-compose.yml` plus dedicated templates `docker/compose.browser-use.yml`, `docker/compose.stagehand.yml`, `docker/compose.steel.yml`, and `docker/browsesieve.playwright.yaml`.
+   - Chromium runs with `network_mode: "service:browsesieve"`, binding DevTools strictly to `127.0.0.1:9223` and routing all egress through `http://127.0.0.1:8888` with `--proxy-bypass-list=<-loopback>`, while agents connect only to `http://browsesieve:9222` (`--cdp-public-host browsesieve:9222`).
+
+---
+
+## 4. Target Policy Format (`browsesieve.yaml`, v1)
+
+Every section uses strict fail-closed validation (`#[serde(deny_unknown_fields)]`, `version == 1`). Loopback entries in `ssrf.allow_hosts` MUST pin an explicit numeric port (`1..=65535`); proxy self-ports (`egress_listen`, `cdp_listen`, and loopback `upstream_cdp`) are unconditionally denied even if allowlisted.
 
 ```yaml
 version: 1
@@ -70,7 +107,7 @@ origins:
     - ["jira-app.test", "id-sso.test"]
 
 taint:
-  on_tainted_cross_origin_write: deny    # deny | prompt | webhook (prompt/webhook fail closed in headless M2)
+  on_tainted_cross_origin_write: deny    # deny | prompt | webhook (prompt always fails closed)
   on_tainted_sensitive_nav: prompt
   max_tainted_query_bytes: 512           # 1..=65536
   seed_canaries: []                      # optional >=8-byte secrets (max 16)
@@ -80,7 +117,7 @@ cdp_gates:
     - "Network.getAllCookies"
     - "Storage.getCookies"
     - "DOM.setFileInputFiles"
-    - "Browser.setDownloadBehavior"
+    - "Browser.setDownloadBehavior"      # omitted in `--profile playwright` and `docker/browsesieve.playwright.yaml`
   runtime_evaluate: audit                # allow | audit | deny (default: audit; tainted contexts deny unless allow)
   runtime_call_function_on: audit        # allow | audit | deny (default: audit)
   add_script_on_new_document: audit      # allow | audit | deny (default: audit)
@@ -89,15 +126,22 @@ dom_hygiene:
   strip_unicode_control: true            # tag block, bidi overrides/isolates, zero-width spoofing (keeps ZWNJ/ZWJ)
   hidden_css_mode: audit                 # audit | strip
   min_hidden_prose_chars: 120            # 1..=100000
+
+webhook:
+  enabled: false                         # disabled by default; zero ML/TLS crates in core binary
+  url: "http://127.0.0.1:9443/eval"      # plain http:// only; use local TLS sidecar for remote HTTPS endpoints
+  timeout_ms: 2000                       # 50..=30000
+  bearer_token_env: "WEBHOOK_TOKEN"      # optional env var name; secret never stored in YAML or logged
+  max_response_bytes: 16384              # 256..=65536
 ```
 
 ---
 
-## 4. Honest Security Boundaries
+## 5. Honest Security Boundaries
 
-- **Plain-HTTP Layer-7 vs HTTPS `CONNECT` Layer-4 Gating (DD-03):** `browsesieve` v0 does **not** generate a local TLS MITM CA or decrypt HTTPS payloads inside `CONNECT` tunnels.
+- **Plain-HTTP Layer-7 vs HTTPS `CONNECT` Layer-4 Gating:** `browsesieve` v0 does **not** generate a local TLS MITM CA or decrypt HTTPS payloads inside `CONNECT` tunnels.
   - On **plain HTTP**, the egress proxy enforces full Layer-7 inspection across initial URLs, `Host` headers, non-hop headers, bounded `<=4 MiB` POST bodies, XHR, WebSocket `101` upgrades, `301/302/303/307/308` `Location` redirects, and WHATWG `Refresh` headers.
   - On **HTTPS `CONNECT`**, the egress proxy enforces strict Layer-4 authority syntax, `userinfo` rejection, `Host`-vs-authority validation, `allowed_origins` `host:port` gating, cross-tab taint checks, and single-lookup post-DNS 22-CIDR + self-port SSRF blocking before `TcpStream::connect`.
-- **What `browsesieve` guarantees deterministically:** No redirect-based origin escape on HTTP, no DNS-rebinding or `localhost`/metadata/self-port SSRF on HTTP or `CONNECT`, no bypass of CDP method gating via `/json/*` discovery or `Target.sendMessageToTarget` nesting, fail-closed cross-tab taint boundaries (`<=2 KB/session`, zero silent provenance eviction), pre-connect six-encoding canary leak containment, deterministic covert-Unicode and hidden-CSS hygiene, and zero `Fetch.enable` collision with Playwright.
-- **Playwright `connectOverCDP` & `Browser.setDownloadBehavior` note:** Default policy blocks `Browser.setDownloadBehavior` fail-closed. Because Playwright's `chromium.connectOverCDP()` automatically sends `Browser.setDownloadBehavior` during default-context bootstrap, Playwright deployments using `connectOverCDP()` configure `cdp_gates.block_methods` to the 3 non-bootstrap escape methods (`Network.getAllCookies`, `Storage.getCookies`, `DOM.setFileInputFiles`).
-- **What `browsesieve` does NOT guarantee alone:** Detecting a visible natural-language social-engineering attack that stays inside a single already-authorized read-only action. Teams needing semantic visible-text scoring can connect an optional webhook to `StackOneHQ/defender`, `BrowseSafe-Guard`, or `Northstar 4B` in Milestone 3.
+- **What `browsesieve` guarantees deterministically:** No redirect-based origin escape on HTTP, no DNS-rebinding or `localhost`/metadata/self-port SSRF on HTTP or `CONNECT`, no bypass of CDP method gating via `/json/*` discovery or `Target.sendMessageToTarget` nesting, fail-closed cross-tab taint boundaries (`<=2 KB/session`, zero silent provenance eviction), pre-connect six-encoding canary leak containment, deterministic covert-Unicode and hidden-CSS hygiene, pure MCP stdout framing, and zero `Fetch.enable` collision with Playwright.
+- **Playwright `connectOverCDP` & `Browser.setDownloadBehavior` note:** Default policy (`PolicyConfig::default()`) blocks `Browser.setDownloadBehavior` fail-closed. Because Playwright's `chromium.connectOverCDP()` automatically sends `Browser.setDownloadBehavior` during default-context bootstrap, Playwright deployments use `--profile playwright` (the default in `cli/` when `--config` is omitted) or `docker/browsesieve.playwright.yaml`, which block the 3 non-bootstrap escape methods (`Network.getAllCookies`, `Storage.getCookies`, `DOM.setFileInputFiles`).
+- **What `browsesieve` does NOT guarantee alone:** Detecting a visible natural-language social-engineering attack that stays inside a single already-authorized read-only action. Teams needing semantic visible-text scoring can enable the optional `webhook` section and point it through a local TLS sidecar to `StackOneHQ/defender`, `BrowseSafe-Guard`, or `Northstar 4B`.

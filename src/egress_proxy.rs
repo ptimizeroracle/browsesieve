@@ -214,6 +214,219 @@ pub trait HostResolver: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, EgressError>> + Send + 'a>>;
 }
 
+/// Error returned when parsing a CLI `--resolve <host_or_suffix>=<ip>` rule.
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ResolveRuleError {
+    /// Entry is missing `=`, has multiple `=`, or has empty host/IP parts.
+    #[error("invalid --resolve rule '{entry}': {reason}")]
+    InvalidSyntax {
+        /// Raw rule string provided by caller.
+        entry: String,
+        /// Validation failure explanation.
+        reason: &'static str,
+    },
+}
+
+/// Strictly validated static DNS override rule (`<host_or_suffix>=<ip>`).
+///
+/// Every address produced by [`OverrideHostResolver`] still passes
+/// unconditionally through [`validate_resolved_addrs`] (22 private CIDRs,
+/// port-pinned `ssrf.allow_hosts`, and proxy + loopback upstream self-ports).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HostResolveRule {
+    /// Normalized lowercase exact hostname or domain suffix (without leading `.` or `*.`).
+    pattern: String,
+    /// When `true`, matches `<anything>.<pattern>` (suffix match); otherwise exact host match.
+    is_suffix: bool,
+    /// Canonical target IP address.
+    ip: IpAddr,
+}
+
+impl HostResolveRule {
+    /// Parses and strictly validates `<host_or_suffix>=<ip>`.
+    ///
+    /// Supported forms:
+    /// - Exact host: `evil-blog.test=127.0.0.1`
+    /// - Leading-dot suffix: `.test=127.0.0.1`
+    /// - Wildcard suffix: `*.test=127.0.0.1`
+    ///
+    /// Rejects bare `.` / `*` / `*.`, ports, userinfo, whitespace/control chars,
+    /// non-canonical IPv4 encodings, and invalid hostnames fail-closed.
+    pub fn parse(raw: &str) -> Result<Self, ResolveRuleError> {
+        if raw.is_empty() || contains_ascii_ctl_or_space(raw) {
+            return Err(ResolveRuleError::InvalidSyntax {
+                entry: raw.to_owned(),
+                reason: "must be non-empty without whitespace or control characters",
+            });
+        }
+        let Some((lhs, rhs)) = raw.split_once('=') else {
+            return Err(ResolveRuleError::InvalidSyntax {
+                entry: raw.to_owned(),
+                reason: "expected <host_or_suffix>=<ip>",
+            });
+        };
+        if rhs.contains('=') || lhs.is_empty() || rhs.is_empty() {
+            return Err(ResolveRuleError::InvalidSyntax {
+                entry: raw.to_owned(),
+                reason: "expected a single '=' separating non-empty host/suffix and IP",
+            });
+        }
+        if lhs.contains(['@', '/', '\\', ':', '?', '#']) {
+            return Err(ResolveRuleError::InvalidSyntax {
+                entry: raw.to_owned(),
+                reason: "host/suffix contains forbidden characters",
+            });
+        }
+
+        let (is_suffix, core_host) = if let Some(rest) = lhs.strip_prefix("*.") {
+            (true, rest)
+        } else if let Some(rest) = lhs.strip_prefix('.') {
+            (true, rest)
+        } else {
+            (false, lhs)
+        };
+
+        if core_host.is_empty() || core_host.contains('*') || core_host.starts_with('.') {
+            return Err(ResolveRuleError::InvalidSyntax {
+                entry: raw.to_owned(),
+                reason: "empty or malformed wildcard/suffix pattern",
+            });
+        }
+        if is_non_canonical_numeric_ipv4(core_host) {
+            return Err(ResolveRuleError::InvalidSyntax {
+                entry: raw.to_owned(),
+                reason: "non-canonical numeric IPv4 host is forbidden",
+            });
+        }
+        let norm_pattern = normalize_host(core_host);
+        if norm_pattern.parse::<IpAddr>().is_ok() {
+            return Err(ResolveRuleError::InvalidSyntax {
+                entry: raw.to_owned(),
+                reason: "cannot override literal IP addresses",
+            });
+        }
+        if !is_valid_dns_hostname(&norm_pattern) {
+            return Err(ResolveRuleError::InvalidSyntax {
+                entry: raw.to_owned(),
+                reason: "invalid DNS hostname or suffix",
+            });
+        }
+
+        // Parse canonical IPv4 or IPv6 (allowing optional `[ipv6]` brackets without zone ID).
+        let ip_str = if let Some(inner) = rhs.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+            if inner.contains('%') {
+                return Err(ResolveRuleError::InvalidSyntax {
+                    entry: raw.to_owned(),
+                    reason: "IPv6 zone IDs are forbidden",
+                });
+            }
+            if inner.parse::<Ipv6Addr>().is_err() {
+                return Err(ResolveRuleError::InvalidSyntax {
+                    entry: raw.to_owned(),
+                    reason: "invalid bracketed IPv6 address",
+                });
+            }
+            inner
+        } else {
+            if rhs.contains(['[', ']', '%']) {
+                return Err(ResolveRuleError::InvalidSyntax {
+                    entry: raw.to_owned(),
+                    reason: "malformed IP address",
+                });
+            }
+            if is_non_canonical_numeric_ipv4(rhs) {
+                return Err(ResolveRuleError::InvalidSyntax {
+                    entry: raw.to_owned(),
+                    reason: "non-canonical numeric IPv4 target is forbidden",
+                });
+            }
+            rhs
+        };
+
+        let ip: IpAddr = ip_str
+            .parse()
+            .map_err(|_| ResolveRuleError::InvalidSyntax {
+                entry: raw.to_owned(),
+                reason: "target must be a canonical IPv4 or IPv6 address",
+            })?;
+
+        Ok(Self {
+            pattern: norm_pattern,
+            is_suffix,
+            ip,
+        })
+    }
+
+    /// Returns `true` if this rule matches the normalized lowercase hostname `norm_host`.
+    #[must_use]
+    pub fn matches(&self, norm_host: &str) -> bool {
+        if self.is_suffix {
+            norm_host.len() > self.pattern.len() + 1
+                && norm_host.ends_with(&self.pattern)
+                && norm_host.as_bytes()[norm_host.len() - self.pattern.len() - 1] == b'.'
+        } else {
+            norm_host == self.pattern
+        }
+    }
+
+    /// Returns the target IP address for this rule.
+    #[must_use]
+    pub const fn ip(&self) -> IpAddr {
+        self.ip
+    }
+}
+
+/// [`HostResolver`] decorator applying validated `--resolve` host/suffix overrides
+/// before falling back to an inner resolver (e.g. [`SystemHostResolver`]).
+///
+/// Resolved [`SocketAddr`] values are NOT exempted from SSRF checks: the egress
+/// proxy passes them unconditionally to [`validate_resolved_addrs`].
+pub struct OverrideHostResolver {
+    rules: Vec<HostResolveRule>,
+    fallback: Arc<dyn HostResolver>,
+}
+
+impl OverrideHostResolver {
+    /// Creates an [`OverrideHostResolver`] with ordered `rules` and a `fallback` resolver.
+    #[must_use]
+    pub fn new(rules: Vec<HostResolveRule>, fallback: Arc<dyn HostResolver>) -> Self {
+        Self { rules, fallback }
+    }
+
+    fn lookup_override(&self, norm_host: &str) -> Option<IpAddr> {
+        // Exact matches take precedence over suffix rules.
+        if let Some(exact) = self
+            .rules
+            .iter()
+            .find(|r| !r.is_suffix && r.matches(norm_host))
+        {
+            return Some(exact.ip);
+        }
+        // Longest suffix match wins among suffix rules.
+        self.rules
+            .iter()
+            .filter(|r| r.is_suffix && r.matches(norm_host))
+            .max_by_key(|r| r.pattern.len())
+            .map(|r| r.ip)
+    }
+}
+
+impl HostResolver for OverrideHostResolver {
+    fn resolve<'a>(
+        &'a self,
+        host: &'a str,
+        port: u16,
+    ) -> Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, EgressError>> + Send + 'a>> {
+        let norm = normalize_host(host);
+        if norm.parse::<IpAddr>().is_err() {
+            if let Some(ip) = self.lookup_override(&norm) {
+                return Box::pin(async move { Ok(vec![SocketAddr::new(ip, port)]) });
+            }
+        }
+        self.fallback.resolve(host, port)
+    }
+}
+
 /// Default production [`HostResolver`] backed by `tokio::net::lookup_host`.
 ///
 /// Literal IPv4/IPv6 strings resolve without invoking system DNS.
@@ -306,12 +519,27 @@ pub struct EgressResponseContext {
     pub body_prefix: Bytes,
 }
 
-/// Narrow synchronous extension seam for Milestone 2 taint and canary modules.
+/// Narrow extension seam for Milestone 2 taint/canary modules and Milestone 3
+/// async webhook escalation.
+///
+/// Synchronous M1/M2 methods remain intact; async methods default to delegating
+/// to their synchronous counterparts so all existing implementers compile unchanged.
 pub trait EgressHook: Send + Sync {
     /// Invoked after URL, origin, post-DNS SSRF, and bounded body collection
     /// succeed on HTTP/WS requests, strictly before `TcpStream::connect`.
     fn on_request(&self, _ctx: &EgressRequestContext) -> HookDecision {
         HookDecision::Allow
+    }
+
+    /// Async variant of [`EgressHook::on_request`] allowing optional external
+    /// webhook escalation without holding internal locks across `.await`.
+    /// Defaults to delegating directly to [`EgressHook::on_request`].
+    fn on_request_async<'a>(
+        &'a self,
+        ctx: &'a EgressRequestContext,
+    ) -> Pin<Box<dyn Future<Output = HookDecision> + Send + 'a>> {
+        let decision = self.on_request(ctx);
+        Box::pin(async move { decision })
     }
 
     /// Invoked after URL, SSRF, and origin/OAuth checks succeed on a redirect target.
@@ -322,6 +550,17 @@ pub trait EgressHook: Send + Sync {
     /// Invoked after authority, origin, and post-DNS SSRF checks succeed on `CONNECT`.
     fn on_connect(&self, _ctx: &EgressConnectContext) -> HookDecision {
         HookDecision::Allow
+    }
+
+    /// Async variant of [`EgressHook::on_connect`] allowing optional external
+    /// webhook escalation on `TaintedSensitiveNav` without holding locks across `.await`.
+    /// Defaults to delegating directly to [`EgressHook::on_connect`].
+    fn on_connect_async<'a>(
+        &'a self,
+        ctx: &'a EgressConnectContext,
+    ) -> Pin<Box<dyn Future<Output = HookDecision> + Send + 'a>> {
+        let decision = self.on_connect(ctx);
+        Box::pin(async move { decision })
     }
 
     /// Invoked on plain-HTTP upstream responses after redirect validation passes
@@ -990,7 +1229,7 @@ async fn handle_proxy_request(
             headers: req.headers().clone(),
             body: Bytes::new(),
         };
-        match state.hook.on_request(&req_ctx) {
+        match state.hook.on_request_async(&req_ctx).await {
             HookDecision::Allow => {}
             HookDecision::Audit { reason } => {
                 state.audit.record(
@@ -1095,7 +1334,7 @@ async fn handle_proxy_request(
         headers: parts.headers.clone(),
         body: collected.clone(),
     };
-    match state.hook.on_request(&req_ctx) {
+    match state.hook.on_request_async(&req_ctx).await {
         HookDecision::Allow => {}
         HookDecision::Audit { reason } => {
             state.audit.record(
@@ -1491,7 +1730,7 @@ async fn handle_connect_request(
         resolved_addr: validated_addr,
         headers: req.headers().clone(),
     };
-    match state.hook.on_connect(&ctx) {
+    match state.hook.on_connect_async(&ctx).await {
         HookDecision::Allow => {}
         HookDecision::Audit { reason } => {
             state.audit.record(
@@ -2333,6 +2572,78 @@ mod tests {
         assert_eq!(
             parse_single_refresh_directive("\u{0120}5"),
             Err(EgressBlockReason::RefreshInvalidHeader)
+        );
+    }
+
+    // Regression caught (INV-05): HostResolveRule strictly validates --resolve
+    // entries fail-closed and OverrideHostResolver outputs always remain subject
+    // to unmodified validate_resolved_addrs (SSRF CIDRs + self-port denial).
+    #[tokio::test]
+    async fn host_resolve_rule_and_override_resolver_enforce_strict_validation_and_ssrf() {
+        for bad in [
+            "",
+            "no-equals",
+            ".=127.0.0.1",
+            "*=127.0.0.1",
+            "*.=127.0.0.1",
+            "foo.*.test=127.0.0.1",
+            "evil.test:80=127.0.0.1",
+            "user@evil.test=127.0.0.1",
+            "127.0.0.1=93.184.216.34",
+            "evil.test=2130706433",
+            "evil.test=0177.0.0.1",
+            "evil.test=not-an-ip",
+            "evil.test=[::1%eth0]",
+            "evil.test=127.0.0.1=extra",
+        ] {
+            assert!(
+                HostResolveRule::parse(bad).is_err(),
+                "expected invalid --resolve rule to fail closed: '{bad}'"
+            );
+        }
+
+        let r_suffix = HostResolveRule::parse(".test=127.0.0.1").expect("leading-dot suffix");
+        let r_wild = HostResolveRule::parse("*.sub.test=::1").expect("wildcard suffix");
+        let r_exact = HostResolveRule::parse("public.test=93.184.216.34").expect("exact override");
+
+        assert!(r_suffix.matches("evil-blog.test"));
+        assert!(!r_suffix.matches("test"));
+        assert!(!r_suffix.matches("nottest"));
+
+        let resolver = OverrideHostResolver::new(
+            vec![r_suffix, r_wild, r_exact],
+            Arc::new(SystemHostResolver),
+        );
+
+        let exact_addrs = resolver.resolve("public.test", 80).await.unwrap();
+        assert_eq!(exact_addrs, vec!["93.184.216.34:80".parse().unwrap()]);
+
+        let sub_addrs = resolver.resolve("app.sub.test", 8080).await.unwrap();
+        assert_eq!(sub_addrs, vec!["[::1]:8080".parse().unwrap()]);
+
+        let test_addrs = resolver.resolve("unlisted.test", 4321).await.unwrap();
+        assert_eq!(test_addrs, vec!["127.0.0.1:4321".parse().unwrap()]);
+
+        // Resolved 127.0.0.1 MUST still be rejected by unmodified validate_resolved_addrs
+        // unless port-pinned in ssrf.allow_hosts, and self-ports are unconditionally blocked!
+        let mut cfg = PolicyConfig::default();
+        cfg.ssrf.allow_hosts.push("trusted.test:4321".to_owned());
+        cfg.ssrf.allow_hosts.push("trusted.test:9223".to_owned());
+        let self_ports: HashSet<u16> = [8888, 9222, 9223].into_iter().collect();
+
+        assert_eq!(
+            validate_resolved_addrs("unlisted.test", 4321, &test_addrs, &cfg, &self_ports),
+            Err(EgressBlockReason::SsrfPrivateIp)
+        );
+        let trusted_ok = resolver.resolve("trusted.test", 4321).await.unwrap();
+        assert_eq!(
+            validate_resolved_addrs("trusted.test", 4321, &trusted_ok, &cfg, &self_ports),
+            Ok("127.0.0.1:4321".parse().unwrap())
+        );
+        let trusted_self = resolver.resolve("trusted.test", 9223).await.unwrap();
+        assert_eq!(
+            validate_resolved_addrs("trusted.test", 9223, &trusted_self, &cfg, &self_ports),
+            Err(EgressBlockReason::SelfPortBlocked)
         );
     }
 

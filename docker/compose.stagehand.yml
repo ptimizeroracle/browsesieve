@@ -1,0 +1,73 @@
+# browsesieve sidecar template for Stagehand (Browserbase / Node) agents.
+# Usage: docker compose -f docker/compose.stagehand.yml up --build
+
+services:
+  browsesieve:
+    build:
+      context: ..
+      dockerfile: Dockerfile
+    image: browsesieve:local
+    user: "65532:65532"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    command:
+      - run
+      - --config
+      - /etc/browsesieve/browsesieve.yaml
+      - --egress-listen
+      - 0.0.0.0:8888
+      - --cdp-listen
+      - 0.0.0.0:9222
+      - --upstream-cdp
+      - http://127.0.0.1:9223
+      - --cdp-public-host
+      - browsesieve:9222
+      - --log-format
+      - jsonl
+    volumes:
+      - ./browsesieve.playwright.yaml:/etc/browsesieve/browsesieve.yaml:ro
+    expose:
+      - "9222"
+    networks:
+      - agent-net
+
+  chromium:
+    image: chromedp/headless-shell:134.0.6998.88
+    network_mode: "service:browsesieve"
+    depends_on:
+      - browsesieve
+    shm_size: "1gb"
+    command:
+      - --no-sandbox
+      - --disable-dev-shm-usage
+      - --disable-background-networking
+      - --remote-debugging-address=127.0.0.1
+      - --remote-debugging-port=9223
+      - --proxy-server=http://127.0.0.1:8888
+      - --proxy-bypass-list=<-loopback>
+
+  stagehand:
+    image: node:22-slim
+    depends_on:
+      - browsesieve
+      - chromium
+    environment:
+      CDP_ENDPOINT: http://browsesieve:9222
+      STAGEHAND_CDP_URL: http://browsesieve:9222
+    command:
+      - node
+      - -e
+      - |
+        const url = process.env.STAGEHAND_CDP_URL;
+        fetch(`${url}/json/version`).then((r) => r.text()).then((t) => {
+          console.log('browsesieve stagehand endpoint:', url, t);
+        });
+    networks:
+      - agent-net
+
+networks:
+  agent-net:
+    driver: bridge

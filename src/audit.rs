@@ -22,6 +22,8 @@ pub enum AuditComponent {
     Egress,
     /// Local HTTP `/json/*` + WebSocket CDP proxy (`--cdp-endpoint`).
     Cdp,
+    /// Optional external approval / scoring webhook (`src/webhook.rs`).
+    Webhook,
 }
 
 /// Security disposition recorded for a single evaluated event.
@@ -146,6 +148,7 @@ impl AuditSink for TracingAuditSink {
         let component = match event.component {
             AuditComponent::Egress => "egress",
             AuditComponent::Cdp => "cdp",
+            AuditComponent::Webhook => "webhook",
         };
         let action = match event.action {
             AuditAction::Allow => "allow",

@@ -22,6 +22,8 @@
 //!   approval handlers (BS-013) land.
 
 use std::collections::HashMap;
+use std::future::Future;
+use std::pin::Pin;
 use std::sync::{Arc, Mutex};
 
 use http::HeaderMap;
@@ -38,6 +40,7 @@ use crate::egress_proxy::{
     parse_http_url, EgressConnectContext, EgressHook, EgressRedirectContext, EgressRequestContext,
     EgressResponseContext,
 };
+use crate::webhook::{WebhookClient, WebhookOutcome, WebhookRequest};
 
 /// Context has read DOM/AXTree/HTTP content from an `UntrustedExternal` origin.
 pub const TAINT_FLAG_READ_UNTRUSTED: u32 = 1 << 0;
@@ -555,6 +558,144 @@ impl<const MAX_CTX: usize, const MAX_PROV: usize, const MAX_TABS: usize>
 
         // Step 5: Compute whether this accepted event introduces taint and check
         // non-evicting provenance capacity BEFORE mutating taint flags.
+        let event_taints = matches!(
+            ev.kind,
+            TaintEventKind::ReadDomOrAxTree
+                | TaintEventKind::Navigate
+                | TaintEventKind::HttpRequest
+        ) && (ev.tier == OriginTier::UntrustedExternal || ev.is_ugc_path)
+            && !cdn_oauth_read_exempt;
+
+        if event_taints {
+            let plen = self.contexts[ctx_idx].prov_len as usize;
+            let mut found = false;
+            let mut pi = 0usize;
+            while pi < plen {
+                if self.contexts[ctx_idx].prov_origins[pi] == ev.origin_id {
+                    found = true;
+                    break;
+                }
+                pi += 1;
+            }
+            if !found {
+                if plen >= MAX_PROV {
+                    self.overflow = true;
+                    return TaintDecision::Deny(TaintDenyReason::CapacityExhausted);
+                }
+                self.contexts[ctx_idx].prov_origins[plen] = ev.origin_id;
+                self.contexts[ctx_idx].prov_len = (plen + 1) as u8;
+            }
+            if ev.tier == OriginTier::UntrustedExternal {
+                self.contexts[ctx_idx].taint_flags |= TAINT_FLAG_READ_UNTRUSTED;
+            }
+            if ev.is_ugc_path {
+                self.contexts[ctx_idx].taint_flags |= TAINT_FLAG_READ_UGC;
+            }
+        }
+
+        if ev.tier == OriginTier::TrustedSensitive {
+            self.contexts[ctx_idx].taint_flags |= TAINT_FLAG_OBSERVED_SENSITIVE;
+        }
+        if ev.verb == HttpVerb::Write {
+            self.contexts[ctx_idx].taint_flags |= TAINT_FLAG_WRITTEN_SAME_ORIGIN;
+            self.contexts[ctx_idx].tabs[tab_idx].saw_write = true;
+        }
+        if ev.is_ugc_path
+            && matches!(
+                ev.kind,
+                TaintEventKind::ReadDomOrAxTree
+                    | TaintEventKind::Navigate
+                    | TaintEventKind::HttpRequest
+            )
+            && !cdn_oauth_read_exempt
+        {
+            self.contexts[ctx_idx].tabs[tab_idx].saw_ugc_read = true;
+        }
+        self.contexts[ctx_idx].tabs[tab_idx].origin_id = ev.origin_id;
+        self.contexts[ctx_idx].tabs[tab_idx].tier = ev.tier;
+        self.step_count = self.step_count.saturating_add(1);
+
+        TaintDecision::Allow
+    }
+
+    /// Commits a webhook-approved transition into the fixed-capacity taint
+    /// kernel fail-closed (F-003), leaving [`TaintKernel::step`] untouched.
+    ///
+    /// Performs the exact non-evicting context/tab/provenance allocations and
+    /// taint-flag updates (`TAINT_FLAG_OBSERVED_SENSITIVE`,
+    /// `TAINT_FLAG_READ_UNTRUSTED`, `TAINT_FLAG_READ_UGC`,
+    /// `TAINT_FLAG_WRITTEN_SAME_ORIGIN`) while preserving [`Self::rep_invariant`].
+    /// Permanently latches `overflow = true` and returns
+    /// `TaintDecision::Deny(TaintDenyReason::CapacityExhausted)` if capacity
+    /// saturates.
+    pub fn record_approved_event(&mut self, ev: TaintEvent) -> TaintDecision {
+        // Step 0: Permanent fail-closed capacity latch.
+        if self.overflow {
+            return TaintDecision::Deny(TaintDenyReason::CapacityExhausted);
+        }
+
+        // Step 1: Locate or allocate BrowserContext slot (never evict).
+        let mut ctx_idx: Option<usize> = None;
+        let clen = self.ctx_len as usize;
+        let mut ci = 0usize;
+        while ci < clen {
+            if self.contexts[ci].active && self.contexts[ci].ctx_id == ev.ctx_id {
+                ctx_idx = Some(ci);
+                break;
+            }
+            ci += 1;
+        }
+        let ctx_idx = match ctx_idx {
+            Some(idx) => idx,
+            None => {
+                if clen >= MAX_CTX {
+                    self.overflow = true;
+                    return TaintDecision::Deny(TaintDenyReason::CapacityExhausted);
+                }
+                self.contexts[clen] = ContextSlot::EMPTY;
+                self.contexts[clen].active = true;
+                self.contexts[clen].ctx_id = ev.ctx_id;
+                self.ctx_len = (clen + 1) as u8;
+                clen
+            }
+        };
+
+        // Step 2: Locate or allocate Tab slot inside ctx_idx (never evict).
+        let mut tab_idx: Option<usize> = None;
+        let tlen = self.contexts[ctx_idx].tab_len as usize;
+        let mut ti = 0usize;
+        while ti < tlen {
+            if self.contexts[ctx_idx].tabs[ti].occupied
+                && self.contexts[ctx_idx].tabs[ti].tab_id == ev.tab_id
+            {
+                tab_idx = Some(ti);
+                break;
+            }
+            ti += 1;
+        }
+        let tab_idx = match tab_idx {
+            Some(idx) => idx,
+            None => {
+                if tlen >= MAX_TABS {
+                    self.overflow = true;
+                    return TaintDecision::Deny(TaintDenyReason::CapacityExhausted);
+                }
+                self.contexts[ctx_idx].tabs[tlen] = TabSlot {
+                    origin_id: ev.origin_id,
+                    tab_id: ev.tab_id,
+                    tier: ev.tier,
+                    saw_ugc_read: false,
+                    saw_write: false,
+                    occupied: true,
+                };
+                self.contexts[ctx_idx].tab_len = (tlen + 1) as u8;
+                tlen
+            }
+        };
+
+        // Step 5: Record non-evicting provenance and taint/tab flags.
+        let cdn_oauth_read_exempt =
+            ev.is_cdn_or_oauth_read && matches!(ev.verb, HttpVerb::Read | HttpVerb::Connect);
         let event_taints = matches!(
             ev.kind,
             TaintEventKind::ReadDomOrAxTree
@@ -1179,20 +1320,228 @@ impl FirewallState {
 pub struct SessionFirewall {
     config: Arc<PolicyConfig>,
     audit: Arc<dyn AuditSink>,
+    webhook: Option<Arc<WebhookClient>>,
     state: Mutex<FirewallState>,
+}
+
+struct PostAllowNavUpdate {
+    conn_id: u64,
+    sid: String,
+    session_key: String,
+    effective_tid: Option<String>,
+    resolved_ctx_id: Option<u32>,
+    url: String,
+}
+
+struct WebhookEscalation {
+    webhook: Arc<WebhookClient>,
+    request: WebhookRequest,
+    approved_event: TaintEvent,
+    explicit_ctx_id: Option<u32>,
+    post_allow_nav: Option<PostAllowNavUpdate>,
+}
+
+enum SyncEvalOutcome {
+    Final(HookDecision),
+    EscalateToWebhook(Box<WebhookEscalation>),
+}
+
+/// Strictness order for conservative multi-context taint joins (F-002):
+/// deterministic blocks (`CapacityExhausted`, `TaintedScriptEval`,
+/// `TaintedOversizedQuery`) always outrank webhook-eligible denials, and
+/// `TaintedCrossOriginWrite` outranks `TaintedSameOriginUgcWrite` and
+/// `TaintedSensitiveNav`.
+const fn deny_reason_priority(reason: TaintDenyReason) -> u8 {
+    match reason {
+        TaintDenyReason::CapacityExhausted => 5,
+        TaintDenyReason::TaintedScriptEval => 4,
+        TaintDenyReason::TaintedOversizedQuery => 3,
+        TaintDenyReason::TaintedCrossOriginWrite => 2,
+        TaintDenyReason::TaintedSameOriginUgcWrite => 1,
+        TaintDenyReason::TaintedSensitiveNav => 1,
+    }
 }
 
 impl SessionFirewall {
     /// Creates a new [`SessionFirewall`] seeded with `config.taint.seed_canaries`
-    /// and sharing the crate's structured [`AuditSink`].
+    /// and sharing the crate's structured [`AuditSink`] (webhook disabled).
     #[must_use]
     pub fn new(config: Arc<PolicyConfig>, audit: Arc<dyn AuditSink>) -> Self {
+        Self::with_webhook(config, audit, None)
+    }
+
+    /// Creates a new [`SessionFirewall`] with an optional validated
+    /// [`WebhookClient`] for async approval escalation on webhook-eligible
+    /// taint denials (BS-013, INV-03).
+    #[must_use]
+    pub fn with_webhook(
+        config: Arc<PolicyConfig>,
+        audit: Arc<dyn AuditSink>,
+        webhook: Option<Arc<WebhookClient>>,
+    ) -> Self {
         let state = FirewallState::new(&config);
         Self {
             config,
             audit,
+            webhook,
             state: Mutex::new(state),
         }
+    }
+
+    fn is_webhook_eligible(&self, reason: TaintDenyReason) -> bool {
+        if self.webhook.is_none() {
+            return false;
+        }
+        match reason {
+            TaintDenyReason::TaintedCrossOriginWrite
+            | TaintDenyReason::TaintedSameOriginUgcWrite => {
+                self.config.taint.on_tainted_cross_origin_write == TaintAction::Webhook
+            }
+            TaintDenyReason::TaintedSensitiveNav => {
+                self.config.taint.on_tainted_sensitive_nav == TaintAction::Webhook
+            }
+            // Deterministic blocks NEVER delegate to external webhooks (INV-03).
+            TaintDenyReason::CapacityExhausted
+            | TaintDenyReason::TaintedOversizedQuery
+            | TaintDenyReason::TaintedScriptEval => false,
+        }
+    }
+
+    /// Enforces the deterministic `max_tainted_query_bytes` guard before any
+    /// webhook escalation (F-001). Because `TaintKernel::step` evaluates
+    /// `HttpVerb::Write` and `OriginTier::TrustedSensitive` before
+    /// `query_bytes`, any oversized query on a tainted non-exempt request or
+    /// navigation must fail closed deterministically with zero webhook calls.
+    fn is_deterministic_oversized_query(&self, ev: &TaintEvent) -> bool {
+        let cdn_oauth_read_exempt =
+            ev.is_cdn_or_oauth_read && matches!(ev.verb, HttpVerb::Read | HttpVerb::Connect);
+        matches!(
+            ev.kind,
+            TaintEventKind::Navigate | TaintEventKind::HttpRequest
+        ) && !cdn_oauth_read_exempt
+            && (ev.query_bytes as usize) > self.config.taint.max_tainted_query_bytes
+    }
+
+    fn snapshot_taint_flags(&self, state: &FirewallState, explicit_ctx_id: Option<u32>) -> u32 {
+        if let Some(cid) = explicit_ctx_id {
+            return state.kernel.context_taint_flags(cid);
+        }
+        let mut active_ids = [0u32; DEFAULT_MAX_CTX];
+        let count = state.kernel.active_context_ids(&mut active_ids);
+        let mut joined = 0u32;
+        for &cid in &active_ids[..count] {
+            joined |= state.kernel.context_taint_flags(cid);
+        }
+        joined
+    }
+
+    fn record_approved_taint_join(
+        kernel: &mut TaintSession,
+        explicit_ctx_id: Option<u32>,
+        ev_template: TaintEvent,
+    ) -> TaintDecision {
+        if kernel.is_overflowed() {
+            return TaintDecision::Deny(TaintDenyReason::CapacityExhausted);
+        }
+        if let Some(ctx_id) = explicit_ctx_id {
+            let mut ev = ev_template;
+            ev.ctx_id = ctx_id;
+            return kernel.record_approved_event(ev);
+        }
+        let mut active_ids = [0u32; DEFAULT_MAX_CTX];
+        let count = kernel.active_context_ids(&mut active_ids);
+        if count == 0 {
+            return kernel.record_approved_event(ev_template);
+        }
+        for &cid in &active_ids[..count] {
+            let mut commit_ev = ev_template;
+            commit_ev.ctx_id = cid;
+            if let TaintDecision::Deny(reason) = kernel.record_approved_event(commit_ev) {
+                return TaintDecision::Deny(reason);
+            }
+        }
+        TaintDecision::Allow
+    }
+
+    fn finalize_after_webhook_allow(&self, esc: WebhookEscalation) -> HookDecision {
+        let Ok(mut state) = self.state.lock() else {
+            return HookDecision::Deny {
+                reason: "firewall_lock_poisoned".to_owned(),
+            };
+        };
+        if state.kernel.is_overflowed() {
+            return HookDecision::Deny {
+                reason: TaintDenyReason::CapacityExhausted.as_code().to_owned(),
+            };
+        }
+
+        // Allocate a fresh tab_id for an approved Page.navigate on a brand-new
+        // session so MAX_TABS enforcement applies uniformly (F-003).
+        let mut approved_event = esc.approved_event;
+        let allocated_nav_tab: Option<u32> = if let Some(ref nav) = esc.post_allow_nav {
+            if let Some(existing) = state
+                .cdp_sessions
+                .get(&(nav.conn_id, nav.session_key.clone()))
+            {
+                if approved_event.tab_id == 0 {
+                    approved_event.tab_id = existing.tab_id;
+                }
+                None
+            } else {
+                let new_tab = state.alloc_tab_id();
+                if approved_event.tab_id == 0 {
+                    approved_event.tab_id = new_tab;
+                }
+                Some(new_tab)
+            }
+        } else {
+            None
+        };
+
+        if let TaintDecision::Deny(reason) =
+            Self::record_approved_taint_join(&mut state.kernel, esc.explicit_ctx_id, approved_event)
+        {
+            return HookDecision::Deny {
+                reason: reason.as_code().to_owned(),
+            };
+        }
+
+        if let Some(nav) = esc.post_allow_nav {
+            if let Some(entry) = state
+                .cdp_sessions
+                .get_mut(&(nav.conn_id, nav.session_key.clone()))
+            {
+                entry.current_url = Some(nav.url.clone());
+            } else {
+                let new_tab = allocated_nav_tab.unwrap_or_else(|| state.alloc_tab_id());
+                state.cdp_sessions.insert(
+                    (nav.conn_id, nav.session_key),
+                    CdpSessionMeta {
+                        ctx_id: nav.resolved_ctx_id,
+                        tab_id: new_tab,
+                        current_url: Some(nav.url.clone()),
+                    },
+                );
+            }
+            let sync_tid = nav.effective_tid.or_else(|| {
+                if !nav.sid.is_empty() {
+                    state
+                        .session_to_target
+                        .get(&(nav.conn_id, nav.sid.clone()))
+                        .cloned()
+                } else {
+                    None
+                }
+            });
+            sync_target_and_session_urls(
+                &mut state,
+                nav.conn_id,
+                &nav.sid,
+                sync_tid.as_deref(),
+                &nav.url,
+            );
+        }
+        HookDecision::Allow
     }
 
     /// Returns `true` if any active browser context is currently tainted.
@@ -1283,18 +1632,30 @@ impl SessionFirewall {
             return state.kernel.step(ev_template);
         }
 
-        // Conservative join (DD-04 / F-003 / SEC-03):
-        // 1. Probe every active context; if ANY active context denies, fail closed!
-        let mut snapshot = state.kernel;
+        // Conservative join (DD-04 / F-002 / F-003 / SEC-03):
+        // 1. Probe EVERY active context against a fresh snapshot of state.kernel so
+        //    probes never cross-contaminate and an earlier webhook-eligible denial
+        //    can never mask a later context's CapacityExhausted or stricter denial.
+        let mut strictest_denial: Option<TaintDenyReason> = None;
         for &cid in &active_ids[..count] {
+            let mut snapshot = state.kernel;
             let mut probe = ev_template;
             probe.ctx_id = cid;
             if let TaintDecision::Deny(reason) = snapshot.step(probe) {
                 if reason == TaintDenyReason::CapacityExhausted {
                     let _ = state.kernel.step(probe);
+                    return TaintDecision::Deny(TaintDenyReason::CapacityExhausted);
                 }
-                return TaintDecision::Deny(reason);
+                strictest_denial = Some(match strictest_denial {
+                    Some(prev) if deny_reason_priority(prev) >= deny_reason_priority(reason) => {
+                        prev
+                    }
+                    _ => reason,
+                });
             }
+        }
+        if let Some(reason) = strictest_denial {
+            return TaintDecision::Deny(reason);
         }
 
         // 2. Commit transition across every active context so untagged traffic
@@ -1310,28 +1671,21 @@ impl SessionFirewall {
         TaintDecision::Allow
     }
 
-    fn evaluate_egress_taint(
+    fn evaluate_egress_request_sync(
         &self,
-        state: &mut FirewallState,
-        explicit_ctx_label: Option<&str>,
-        ev_template: TaintEvent,
-    ) -> TaintDecision {
-        let explicit_id = explicit_ctx_label.map(|label| state.intern_ctx(label));
-        self.evaluate_taint_join(state, explicit_id, ev_template)
-    }
-}
-
-impl EgressHook for SessionFirewall {
-    fn on_request(&self, ctx: &EgressRequestContext) -> HookDecision {
+        ctx: &EgressRequestContext,
+        allow_webhook: bool,
+    ) -> SyncEvalOutcome {
         let Ok(mut state) = self.state.lock() else {
-            return HookDecision::Deny {
+            return SyncEvalOutcome::Final(HookDecision::Deny {
                 reason: "firewall_lock_poisoned".to_owned(),
-            };
+            });
         };
 
         let target_origin = fingerprint_origin(&ctx.url.scheme, &ctx.url.host, ctx.url.port);
 
         // 1. Multi-encoding Canary & Secret Leak scan BEFORE upstream TCP dial (INV-06).
+        //    Canary blocks are strictly deterministic and NEVER delegated to webhooks (INV-03).
         let full_url = format!(
             "{}://{}{}",
             ctx.url.scheme,
@@ -1362,9 +1716,9 @@ impl EgressHook for SessionFirewall {
                 canary_match,
                 &ctx.url.host,
             );
-            return HookDecision::Deny {
+            return SyncEvalOutcome::Final(HookDecision::Deny {
                 reason: "canary_leak_egress".to_owned(),
-            };
+            });
         }
 
         // 2. Cross-tab taint evaluation (BS-008).
@@ -1408,12 +1762,148 @@ impl EgressHook for SessionFirewall {
         };
 
         let explicit_ctx = extract_proxy_auth_context(&ctx.headers);
-        match self.evaluate_egress_taint(&mut state, explicit_ctx.as_deref(), ev) {
-            TaintDecision::Allow => HookDecision::Allow,
-            TaintDecision::Deny(reason) => HookDecision::Deny {
-                reason: reason.as_code().to_owned(),
+        let explicit_id = explicit_ctx.as_deref().map(|label| state.intern_ctx(label));
+        match self.evaluate_taint_join(&mut state, explicit_id, ev) {
+            TaintDecision::Allow => SyncEvalOutcome::Final(HookDecision::Allow),
+            TaintDecision::Deny(reason) => {
+                if self.is_webhook_eligible(reason) && self.is_deterministic_oversized_query(&ev) {
+                    return SyncEvalOutcome::Final(HookDecision::Deny {
+                        reason: TaintDenyReason::TaintedOversizedQuery.as_code().to_owned(),
+                    });
+                }
+                if allow_webhook && self.is_webhook_eligible(reason) {
+                    if let Some(ref webhook) = self.webhook {
+                        let taint_flags = self.snapshot_taint_flags(&state, explicit_id);
+                        let request = WebhookRequest::from_redacted(
+                            AuditComponent::Egress,
+                            reason.as_code(),
+                            &ctx.method,
+                            &ctx.url.scheme,
+                            &ctx.url.host,
+                            ctx.url.port,
+                            tier,
+                            taint_flags,
+                            is_ugc_path,
+                        );
+                        return SyncEvalOutcome::EscalateToWebhook(Box::new(WebhookEscalation {
+                            webhook: Arc::clone(webhook),
+                            request,
+                            approved_event: ev,
+                            explicit_ctx_id: explicit_id,
+                            post_allow_nav: None,
+                        }));
+                    }
+                }
+                SyncEvalOutcome::Final(HookDecision::Deny {
+                    reason: reason.as_code().to_owned(),
+                })
+            }
+        }
+    }
+
+    fn evaluate_egress_connect_sync(
+        &self,
+        ctx: &EgressConnectContext,
+        allow_webhook: bool,
+    ) -> SyncEvalOutcome {
+        let Ok(mut state) = self.state.lock() else {
+            return SyncEvalOutcome::Final(HookDecision::Deny {
+                reason: "firewall_lock_poisoned".to_owned(),
+            });
+        };
+
+        let target_origin = fingerprint_origin("https", &ctx.authority.host, ctx.authority.port);
+        let (tier, is_ugc_path) =
+            self.config
+                .classify_origin("https", &ctx.authority.host, ctx.authority.port, "/");
+        let is_cdn_or_oauth_read = tier != OriginTier::TrustedSensitive
+            && !is_ugc_path
+            && self.config.is_cdn_or_oauth_read_exempt(
+                "https",
+                &ctx.authority.host,
+                ctx.authority.port,
+            );
+        let is_allowlisted_sensitive = !self.config.origins.allowed_origins.is_empty()
+            && self
+                .config
+                .is_origin_allowed("https", &ctx.authority.host, ctx.authority.port);
+
+        let ev = TaintEvent {
+            ctx_id: 0,
+            tab_id: 0,
+            origin_id: target_origin,
+            tier,
+            kind: TaintEventKind::HttpRequest,
+            verb: HttpVerb::Connect,
+            query_bytes: 0,
+            is_ugc_path,
+            is_cdn_or_oauth_read,
+            is_allowlisted_sensitive,
+        };
+        let explicit_ctx = extract_proxy_auth_context(&ctx.headers);
+        let explicit_id = explicit_ctx.as_deref().map(|label| state.intern_ctx(label));
+        match self.evaluate_taint_join(&mut state, explicit_id, ev) {
+            TaintDecision::Allow => SyncEvalOutcome::Final(HookDecision::Allow),
+            TaintDecision::Deny(reason) => {
+                if allow_webhook && self.is_webhook_eligible(reason) {
+                    if let Some(ref webhook) = self.webhook {
+                        let taint_flags = self.snapshot_taint_flags(&state, explicit_id);
+                        let request = WebhookRequest::from_redacted(
+                            AuditComponent::Egress,
+                            reason.as_code(),
+                            "CONNECT",
+                            "https",
+                            &ctx.authority.host,
+                            ctx.authority.port,
+                            tier,
+                            taint_flags,
+                            is_ugc_path,
+                        );
+                        return SyncEvalOutcome::EscalateToWebhook(Box::new(WebhookEscalation {
+                            webhook: Arc::clone(webhook),
+                            request,
+                            approved_event: ev,
+                            explicit_ctx_id: explicit_id,
+                            post_allow_nav: None,
+                        }));
+                    }
+                }
+                SyncEvalOutcome::Final(HookDecision::Deny {
+                    reason: reason.as_code().to_owned(),
+                })
+            }
+        }
+    }
+}
+
+impl EgressHook for SessionFirewall {
+    fn on_request(&self, ctx: &EgressRequestContext) -> HookDecision {
+        match self.evaluate_egress_request_sync(ctx, false) {
+            SyncEvalOutcome::Final(d) => d,
+            SyncEvalOutcome::EscalateToWebhook(_) => HookDecision::Deny {
+                reason: "webhook_unavailable_in_sync_hook".to_owned(),
             },
         }
+    }
+
+    fn on_request_async<'a>(
+        &'a self,
+        ctx: &'a EgressRequestContext,
+    ) -> Pin<Box<dyn Future<Output = HookDecision> + Send + 'a>> {
+        // Acquire and DROP Mutex<FirewallState> synchronously before constructing
+        // the async block so the lock can never be held across .await (INV-03).
+        let outcome = self.evaluate_egress_request_sync(ctx, true);
+        Box::pin(async move {
+            match outcome {
+                SyncEvalOutcome::Final(decision) => decision,
+                SyncEvalOutcome::EscalateToWebhook(esc) => {
+                    match esc.webhook.evaluate(&esc.request).await {
+                        WebhookOutcome::Allow => self.finalize_after_webhook_allow(*esc),
+                        WebhookOutcome::Deny { reason } => HookDecision::Deny { reason },
+                    }
+                }
+            }
+        })
     }
 
     fn on_redirect(&self, ctx: &EgressRedirectContext) -> HookDecision {
@@ -1488,47 +1978,30 @@ impl EgressHook for SessionFirewall {
     }
 
     fn on_connect(&self, ctx: &EgressConnectContext) -> HookDecision {
-        let Ok(mut state) = self.state.lock() else {
-            return HookDecision::Deny {
-                reason: "firewall_lock_poisoned".to_owned(),
-            };
-        };
-
-        let target_origin = fingerprint_origin("https", &ctx.authority.host, ctx.authority.port);
-        let (tier, is_ugc_path) =
-            self.config
-                .classify_origin("https", &ctx.authority.host, ctx.authority.port, "/");
-        let is_cdn_or_oauth_read = tier != OriginTier::TrustedSensitive
-            && !is_ugc_path
-            && self.config.is_cdn_or_oauth_read_exempt(
-                "https",
-                &ctx.authority.host,
-                ctx.authority.port,
-            );
-        let is_allowlisted_sensitive = !self.config.origins.allowed_origins.is_empty()
-            && self
-                .config
-                .is_origin_allowed("https", &ctx.authority.host, ctx.authority.port);
-
-        let ev = TaintEvent {
-            ctx_id: 0,
-            tab_id: 0,
-            origin_id: target_origin,
-            tier,
-            kind: TaintEventKind::HttpRequest,
-            verb: HttpVerb::Connect,
-            query_bytes: 0,
-            is_ugc_path,
-            is_cdn_or_oauth_read,
-            is_allowlisted_sensitive,
-        };
-        let explicit_ctx = extract_proxy_auth_context(&ctx.headers);
-        match self.evaluate_egress_taint(&mut state, explicit_ctx.as_deref(), ev) {
-            TaintDecision::Allow => HookDecision::Allow,
-            TaintDecision::Deny(reason) => HookDecision::Deny {
-                reason: reason.as_code().to_owned(),
+        match self.evaluate_egress_connect_sync(ctx, false) {
+            SyncEvalOutcome::Final(d) => d,
+            SyncEvalOutcome::EscalateToWebhook(_) => HookDecision::Deny {
+                reason: "webhook_unavailable_in_sync_hook".to_owned(),
             },
         }
+    }
+
+    fn on_connect_async<'a>(
+        &'a self,
+        ctx: &'a EgressConnectContext,
+    ) -> Pin<Box<dyn Future<Output = HookDecision> + Send + 'a>> {
+        let outcome = self.evaluate_egress_connect_sync(ctx, true);
+        Box::pin(async move {
+            match outcome {
+                SyncEvalOutcome::Final(decision) => decision,
+                SyncEvalOutcome::EscalateToWebhook(esc) => {
+                    match esc.webhook.evaluate(&esc.request).await {
+                        WebhookOutcome::Allow => self.finalize_after_webhook_allow(*esc),
+                        WebhookOutcome::Deny { reason } => HookDecision::Deny { reason },
+                    }
+                }
+            }
+        })
     }
 
     fn on_response(&self, ctx: &EgressResponseContext) -> HookDecision {
@@ -1555,30 +2028,23 @@ impl EgressHook for SessionFirewall {
     }
 }
 
-impl CdpHook for SessionFirewall {
-    fn on_ws_connection_opened(&self, conn_id: u64, client_path: &str) {
+impl SessionFirewall {
+    fn evaluate_cdp_command_sync(
+        &self,
+        conn_id: u64,
+        ctx: &CdpCommandContext,
+        allow_webhook: bool,
+    ) -> SyncEvalOutcome {
         let Ok(mut state) = self.state.lock() else {
-            return;
-        };
-        if let Some(rest) = client_path.strip_prefix("/devtools/page/") {
-            let tid = rest.split(['/', '?', '#']).next().unwrap_or("");
-            if !tid.is_empty() {
-                state.conn_page_target.insert(conn_id, tid.to_owned());
-            }
-        }
-    }
-
-    fn on_client_command_for_conn(&self, conn_id: u64, ctx: &CdpCommandContext) -> HookDecision {
-        let Ok(mut state) = self.state.lock() else {
-            return HookDecision::Deny {
+            return SyncEvalOutcome::Final(HookDecision::Deny {
                 reason: "firewall_lock_poisoned".to_owned(),
-            };
+            });
         };
 
         if state.kernel.is_overflowed() {
-            return HookDecision::Deny {
+            return SyncEvalOutcome::Final(HookDecision::Deny {
                 reason: TaintDenyReason::CapacityExhausted.as_code().to_owned(),
-            };
+            });
         }
 
         let sid = ctx.session_id.as_deref().unwrap_or("");
@@ -1609,9 +2075,9 @@ impl CdpHook for SessionFirewall {
                     if !state.pending_cdp.contains_key(&key)
                         && state.pending_cdp.len() >= MAX_PENDING_CDP_REQUESTS
                     {
-                        return HookDecision::Deny {
+                        return SyncEvalOutcome::Final(HookDecision::Deny {
                             reason: "cdp_pending_capacity_exhausted".to_owned(),
-                        };
+                        });
                     }
                     state.pending_cdp.insert(key, PendingCdpKind::GetFullAxTree);
                 }
@@ -1620,9 +2086,9 @@ impl CdpHook for SessionFirewall {
                     if !state.pending_cdp.contains_key(&key)
                         && state.pending_cdp.len() >= MAX_PENDING_CDP_REQUESTS
                     {
-                        return HookDecision::Deny {
+                        return SyncEvalOutcome::Final(HookDecision::Deny {
                             reason: "cdp_pending_capacity_exhausted".to_owned(),
-                        };
+                        });
                     }
                     let computed_styles: Vec<String> = ctx
                         .params
@@ -1644,6 +2110,7 @@ impl CdpHook for SessionFirewall {
         }
 
         // Gate script evaluation methods when the context (or conservative join) is tainted.
+        // ScriptEval blocks are strictly deterministic and NEVER delegate to webhooks (INV-03).
         if matches!(
             ctx.method.as_str(),
             "Runtime.evaluate" | "Runtime.callFunctionOn" | "Page.addScriptToEvaluateOnNewDocument"
@@ -1662,12 +2129,14 @@ impl CdpHook for SessionFirewall {
                 is_cdn_or_oauth_read: false,
                 is_allowlisted_sensitive: false,
             };
-            return match self.evaluate_taint_join(&mut state, resolved_ctx_id, ev) {
-                TaintDecision::Allow => HookDecision::Allow,
-                TaintDecision::Deny(reason) => HookDecision::Deny {
-                    reason: reason.as_code().to_owned(),
+            return SyncEvalOutcome::Final(
+                match self.evaluate_taint_join(&mut state, resolved_ctx_id, ev) {
+                    TaintDecision::Allow => HookDecision::Allow,
+                    TaintDecision::Deny(reason) => HookDecision::Deny {
+                        reason: reason.as_code().to_owned(),
+                    },
                 },
-            };
+            );
         }
 
         // Gate Page.navigate and Target.createTarget fail-closed (SEC-02 + BS-008).
@@ -1680,18 +2149,18 @@ impl CdpHook for SessionFirewall {
 
             let Some(url_str) = raw_url_opt else {
                 if ctx.method == "Target.createTarget" {
-                    return HookDecision::Allow;
+                    return SyncEvalOutcome::Final(HookDecision::Allow);
                 }
-                return HookDecision::Deny {
+                return SyncEvalOutcome::Final(HookDecision::Deny {
                     reason: "invalid_url".to_owned(),
-                };
+                });
             };
 
             let trimmed = url_str.trim();
             if trimmed.eq_ignore_ascii_case("about:blank")
                 || (ctx.method == "Target.createTarget" && trimmed.is_empty())
             {
-                return HookDecision::Allow;
+                return SyncEvalOutcome::Final(HookDecision::Allow);
             }
 
             match parse_http_url(trimmed) {
@@ -1764,29 +2233,76 @@ impl CdpHook for SessionFirewall {
                                     trimmed,
                                 );
                             }
-                            return HookDecision::Allow;
+                            return SyncEvalOutcome::Final(HookDecision::Allow);
                         }
                         TaintDecision::Deny(reason) => {
-                            return HookDecision::Deny {
+                            if self.is_webhook_eligible(reason)
+                                && self.is_deterministic_oversized_query(&ev)
+                            {
+                                return SyncEvalOutcome::Final(HookDecision::Deny {
+                                    reason: TaintDenyReason::TaintedOversizedQuery
+                                        .as_code()
+                                        .to_owned(),
+                                });
+                            }
+                            if allow_webhook && self.is_webhook_eligible(reason) {
+                                if let Some(ref webhook) = self.webhook {
+                                    let taint_flags =
+                                        self.snapshot_taint_flags(&state, resolved_ctx_id);
+                                    let request = WebhookRequest::from_redacted(
+                                        AuditComponent::Cdp,
+                                        reason.as_code(),
+                                        &ctx.method,
+                                        &parsed.scheme,
+                                        &parsed.host,
+                                        parsed.port,
+                                        tier,
+                                        taint_flags,
+                                        is_ugc_path,
+                                    );
+                                    let post_allow_nav = if ctx.method == "Page.navigate" {
+                                        Some(PostAllowNavUpdate {
+                                            conn_id,
+                                            sid: sid.to_owned(),
+                                            session_key,
+                                            effective_tid,
+                                            resolved_ctx_id,
+                                            url: trimmed.to_owned(),
+                                        })
+                                    } else {
+                                        None
+                                    };
+                                    return SyncEvalOutcome::EscalateToWebhook(Box::new(
+                                        WebhookEscalation {
+                                            webhook: Arc::clone(webhook),
+                                            request,
+                                            approved_event: ev,
+                                            explicit_ctx_id: resolved_ctx_id,
+                                            post_allow_nav,
+                                        },
+                                    ));
+                                }
+                            }
+                            return SyncEvalOutcome::Final(HookDecision::Deny {
                                 reason: reason.as_code().to_owned(),
-                            };
+                            });
                         }
                     }
                 }
                 Err(crate::egress_proxy::EgressBlockReason::FileSchemeBlocked) => {
                     if self.config.ssrf.block_file_scheme {
-                        return HookDecision::Deny {
+                        return SyncEvalOutcome::Final(HookDecision::Deny {
                             reason: "file_scheme_blocked".to_owned(),
-                        };
+                        });
                     }
-                    return HookDecision::Allow;
+                    return SyncEvalOutcome::Final(HookDecision::Allow);
                 }
                 Err(crate::egress_proxy::EgressBlockReason::SchemeBlocked) => {
                     if is_script_or_data_scheme(trimmed) {
                         if self.config.cdp_gates.runtime_evaluate == CdpGateMode::Deny {
-                            return HookDecision::Deny {
+                            return SyncEvalOutcome::Final(HookDecision::Deny {
                                 reason: "cdp_script_method_denied".to_owned(),
-                            };
+                            });
                         }
                         let (origin_id, tier, is_ugc) =
                             classify_optional_url(&self.config, current_url.as_deref());
@@ -1802,23 +2318,25 @@ impl CdpHook for SessionFirewall {
                             is_cdn_or_oauth_read: false,
                             is_allowlisted_sensitive: false,
                         };
-                        return match self.evaluate_taint_join(&mut state, resolved_ctx_id, ev) {
-                            TaintDecision::Allow => HookDecision::Audit {
-                                reason: "cdp_script_scheme_nav".to_owned(),
+                        return SyncEvalOutcome::Final(
+                            match self.evaluate_taint_join(&mut state, resolved_ctx_id, ev) {
+                                TaintDecision::Allow => HookDecision::Audit {
+                                    reason: "cdp_script_scheme_nav".to_owned(),
+                                },
+                                TaintDecision::Deny(reason) => HookDecision::Deny {
+                                    reason: reason.as_code().to_owned(),
+                                },
                             },
-                            TaintDecision::Deny(reason) => HookDecision::Deny {
-                                reason: reason.as_code().to_owned(),
-                            },
-                        };
+                        );
                     }
-                    return HookDecision::Deny {
+                    return SyncEvalOutcome::Final(HookDecision::Deny {
                         reason: "scheme_blocked".to_owned(),
-                    };
+                    });
                 }
                 Err(reason) => {
-                    return HookDecision::Deny {
+                    return SyncEvalOutcome::Final(HookDecision::Deny {
                         reason: reason.as_code().to_owned(),
-                    };
+                    });
                 }
             }
         }
@@ -1862,15 +2380,59 @@ impl CdpHook for SessionFirewall {
                     if let TaintDecision::Deny(reason) =
                         self.evaluate_taint_join(&mut state, resolved_ctx_id, ev)
                     {
-                        return HookDecision::Deny {
+                        return SyncEvalOutcome::Final(HookDecision::Deny {
                             reason: reason.as_code().to_owned(),
-                        };
+                        });
                     }
                 }
             }
         }
 
-        HookDecision::Allow
+        SyncEvalOutcome::Final(HookDecision::Allow)
+    }
+}
+
+impl CdpHook for SessionFirewall {
+    fn on_ws_connection_opened(&self, conn_id: u64, client_path: &str) {
+        let Ok(mut state) = self.state.lock() else {
+            return;
+        };
+        if let Some(rest) = client_path.strip_prefix("/devtools/page/") {
+            let tid = rest.split(['/', '?', '#']).next().unwrap_or("");
+            if !tid.is_empty() {
+                state.conn_page_target.insert(conn_id, tid.to_owned());
+            }
+        }
+    }
+
+    fn on_client_command_for_conn(&self, conn_id: u64, ctx: &CdpCommandContext) -> HookDecision {
+        match self.evaluate_cdp_command_sync(conn_id, ctx, false) {
+            SyncEvalOutcome::Final(d) => d,
+            SyncEvalOutcome::EscalateToWebhook(_) => HookDecision::Deny {
+                reason: "webhook_unavailable_in_sync_hook".to_owned(),
+            },
+        }
+    }
+
+    fn on_client_command_async<'a>(
+        &'a self,
+        conn_id: u64,
+        ctx: &'a CdpCommandContext,
+    ) -> Pin<Box<dyn Future<Output = HookDecision> + Send + 'a>> {
+        // Acquire and DROP Mutex<FirewallState> synchronously before constructing
+        // the async block so the lock can never be held across .await (INV-03).
+        let outcome = self.evaluate_cdp_command_sync(conn_id, ctx, true);
+        Box::pin(async move {
+            match outcome {
+                SyncEvalOutcome::Final(decision) => decision,
+                SyncEvalOutcome::EscalateToWebhook(esc) => {
+                    match esc.webhook.evaluate(&esc.request).await {
+                        WebhookOutcome::Allow => self.finalize_after_webhook_allow(*esc),
+                        WebhookOutcome::Deny { reason } => HookDecision::Deny { reason },
+                    }
+                }
+            }
+        })
     }
 
     fn on_upstream_frame(&self, conn_id: u64, raw_json: &str) -> Option<String> {
@@ -3534,5 +4096,113 @@ mod tests {
             HeaderValue::from_static("Basic Y3R4PWN0eC1nYW1tYTp1bnVzZWQ="),
         );
         assert_eq!(extract_proxy_auth_context(&h).as_deref(), Some("ctx-gamma"));
+    }
+
+    // Regression caught (F-003): TaintKernel::record_approved_event commits
+    // webhook-approved TrustedSensitive and UntrustedExternal transitions into
+    // taint_flags, tab slots (enforcing MAX_TABS), and non-evicting provenance
+    // (enforcing MAX_PROV) while preserving rep_invariant() at every step.
+    #[test]
+    fn record_approved_event_commits_flags_tabs_provenance_and_preserves_rep_invariant() {
+        let mut kernel = TaintSession::new(KernelPolicy::default());
+        assert!(kernel.rep_invariant());
+
+        // 1. UGC-only read taints ctx 0 with TAINT_FLAG_READ_UGC only.
+        let ugc_ev = TaintEvent {
+            ctx_id: 0,
+            tab_id: 1,
+            origin_id: 100,
+            tier: OriginTier::TrustedSensitive,
+            kind: TaintEventKind::ReadDomOrAxTree,
+            verb: HttpVerb::Read,
+            query_bytes: 0,
+            is_ugc_path: true,
+            is_cdn_or_oauth_read: false,
+            is_allowlisted_sensitive: true,
+        };
+        assert_eq!(kernel.step(ugc_ev), TaintDecision::Allow);
+        assert_eq!(kernel.context_taint_flags(0) & TAINT_FLAG_READ_UNTRUSTED, 0);
+        assert!(kernel.rep_invariant());
+
+        // 2. Webhook-approved TrustedSensitive navigation sets TAINT_FLAG_OBSERVED_SENSITIVE
+        //    and allocates tab_id 2.
+        let nav_ev = TaintEvent {
+            ctx_id: 0,
+            tab_id: 2,
+            origin_id: 200,
+            tier: OriginTier::TrustedSensitive,
+            kind: TaintEventKind::Navigate,
+            verb: HttpVerb::Read,
+            query_bytes: 0,
+            is_ugc_path: false,
+            is_cdn_or_oauth_read: false,
+            is_allowlisted_sensitive: false,
+        };
+        assert_eq!(kernel.record_approved_event(nav_ev), TaintDecision::Allow);
+        assert_ne!(
+            kernel.context_taint_flags(0) & TAINT_FLAG_OBSERVED_SENSITIVE,
+            0
+        );
+        assert_eq!(kernel.context_tab_len(0), 2);
+        assert!(kernel.rep_invariant());
+
+        // 3. Webhook-approved UntrustedExternal POSTs set TAINT_FLAG_READ_UNTRUSTED +
+        //    TAINT_FLAG_WRITTEN_SAME_ORIGIN, record distinct prov_origins, and latch
+        //    CapacityExhausted on the (DEFAULT_MAX_PROV + 1)-th distinct tainting origin.
+        for i in 0..DEFAULT_MAX_PROV {
+            let write_ev = TaintEvent {
+                ctx_id: 0,
+                tab_id: 2,
+                origin_id: 1000 + i as u64,
+                tier: OriginTier::UntrustedExternal,
+                kind: TaintEventKind::HttpRequest,
+                verb: HttpVerb::Write,
+                query_bytes: 0,
+                is_ugc_path: false,
+                is_cdn_or_oauth_read: false,
+                is_allowlisted_sensitive: false,
+            };
+            let res = kernel.record_approved_event(write_ev);
+            assert!(kernel.rep_invariant());
+            // Provenance slot 0 was already occupied by origin 100 (UGC read), so
+            // slots 1..15 fit origins 1000..1014 and index 15 (17th distinct origin) overflows.
+            if i < DEFAULT_MAX_PROV - 1 {
+                assert_eq!(res, TaintDecision::Allow);
+                assert_ne!(kernel.context_taint_flags(0) & TAINT_FLAG_READ_UNTRUSTED, 0);
+                assert_ne!(
+                    kernel.context_taint_flags(0) & TAINT_FLAG_WRITTEN_SAME_ORIGIN,
+                    0
+                );
+            } else {
+                assert_eq!(res, TaintDecision::Deny(TaintDenyReason::CapacityExhausted));
+                assert!(kernel.is_overflowed());
+            }
+        }
+        assert!(kernel.rep_invariant());
+
+        // 4. MAX_TABS overflow via record_approved_event latches CapacityExhausted cleanly.
+        let mut tab_kernel = TaintSession::new(KernelPolicy::default());
+        for tid in 1..=(DEFAULT_MAX_TABS as u32 + 1) {
+            let ev = TaintEvent {
+                ctx_id: 0,
+                tab_id: tid,
+                origin_id: 500,
+                tier: OriginTier::TrustedSensitive,
+                kind: TaintEventKind::Navigate,
+                verb: HttpVerb::Read,
+                query_bytes: 0,
+                is_ugc_path: false,
+                is_cdn_or_oauth_read: false,
+                is_allowlisted_sensitive: false,
+            };
+            let res = tab_kernel.record_approved_event(ev);
+            assert!(tab_kernel.rep_invariant());
+            if (tid as usize) <= DEFAULT_MAX_TABS {
+                assert_eq!(res, TaintDecision::Allow);
+            } else {
+                assert_eq!(res, TaintDecision::Deny(TaintDenyReason::CapacityExhausted));
+                assert!(tab_kernel.is_overflowed());
+            }
+        }
     }
 }

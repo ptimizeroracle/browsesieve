@@ -1,0 +1,54 @@
+# Production Playwright-compatible browsesieve v1 policy for Docker sidecar fleets.
+# Blocks cookie and file-input CDP escape methods while permitting Playwright's
+# connectOverCDP() default-context bootstrap (DD-03).
+version: 1
+
+ssrf:
+  block_private_ips: true
+  block_file_scheme: true
+  allow_hosts: []
+
+origins:
+  trusted_sensitive:
+    - "mail.google.com"
+    - "github.com"
+    - "*.atlassian.net"
+  trusted_public:
+    - "news.ycombinator.com"
+  ugc_paths:
+    - "github.com/*/issues/*"
+    - "github.com/*/pull/*"
+  allowed_origins: []
+  oauth_exempt_redirects:
+    - "accounts.google.com"
+    - "id.atlassian.com"
+    - "login.microsoftonline.com"
+  oauth_redirect_pairs: []
+
+taint:
+  on_tainted_cross_origin_write: deny
+  on_tainted_sensitive_nav: prompt
+  max_tainted_query_bytes: 512
+  seed_canaries: []
+
+cdp_gates:
+  block_methods:
+    - "Network.getAllCookies"
+    - "Storage.getCookies"
+    - "DOM.setFileInputFiles"
+  runtime_evaluate: audit
+  runtime_call_function_on: audit
+  add_script_on_new_document: audit
+
+dom_hygiene:
+  strip_unicode_control: true
+  hidden_css_mode: audit
+  min_hidden_prose_chars: 120
+
+# Optional external classifier / human-approval webhook (disabled by default).
+# Remote HTTPS classifiers (e.g. StackOneHQ/defender, BrowseSafe-Guard) MUST be
+# reached through a local plain-HTTP TLS sidecar (DD-02).
+webhook:
+  enabled: false
+  timeout_ms: 2000
+  max_response_bytes: 16384

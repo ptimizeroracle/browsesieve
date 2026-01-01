@@ -1,0 +1,18 @@
+{
+  "name": "browsesieve",
+  "version": "0.1.0",
+  "description": "Zero-config CLI wrapper for browsesieve — deterministic Same-Origin Policy & egress firewall for browser agents",
+  "license": "Apache-2.0",
+  "type": "module",
+  "bin": {
+    "browsesieve": "./bin/browsesieve.mjs"
+  },
+  "files": [
+    "bin/",
+    "lib/"
+  ],
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {}
+}

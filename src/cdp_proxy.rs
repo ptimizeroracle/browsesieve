@@ -20,8 +20,9 @@
 //!   fail closed with spec-valid JSON-RPC `{id, sessionId?, error}` replies and
 //!   zero panics.
 
+use std::future::Future;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
@@ -41,13 +42,17 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, ReadBuf};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
+use tokio_tungstenite::tungstenite::client::IntoClientRequest;
 use tokio_tungstenite::tungstenite::handshake::server::{
     ErrorResponse as WsHandshakeError, Request as WsRequest, Response as WsResponse,
 };
 use tokio_tungstenite::tungstenite::Message;
 
 pub use crate::audit::{AuditAction, AuditComponent, AuditEvent, AuditSink, HookDecision};
-use crate::config::{is_valid_cdp_method_name, CdpMethodPolicyDecision, PolicyConfig};
+use crate::config::{
+    is_loopback_or_unspecified_host, is_non_canonical_numeric_ipv4, is_valid_cdp_method_name,
+    normalize_host, CdpMethodPolicyDecision, PolicyConfig,
+};
 
 /// Maximum HTTP request header bytes buffered during the split-packet-safe peek.
 pub const MAX_PEEK_HEADER_BYTES: usize = 16 * 1024;
@@ -87,6 +92,14 @@ pub enum CdpError {
     /// Upstream `/json/*` discovery payload could not be parsed or rewritten.
     #[error("invalid upstream CDP discovery JSON: {0}")]
     InvalidDiscoveryJson(String),
+    /// Configured `--cdp-public-host` authority was malformed or unspecified.
+    #[error("invalid --cdp-public-host '{host}': {reason}")]
+    InvalidPublicHost {
+        /// Raw public host value.
+        host: String,
+        /// Validation failure details.
+        reason: &'static str,
+    },
 }
 
 /// Validated upstream Chromium DevTools endpoint descriptor.
@@ -177,9 +190,23 @@ impl UpstreamCdp {
                 url: raw.to_owned(),
                 reason: "invalid port",
             })?;
-            (h.to_ascii_lowercase(), port, false)
+            let norm_h = normalize_host(h);
+            if norm_h.is_empty() {
+                return Err(CdpError::InvalidUpstreamUrl {
+                    url: raw.to_owned(),
+                    reason: "empty host after normalization",
+                });
+            }
+            (norm_h, port, false)
         } else {
-            (authority.to_ascii_lowercase(), 80, false)
+            let norm_h = normalize_host(authority);
+            if norm_h.is_empty() {
+                return Err(CdpError::InvalidUpstreamUrl {
+                    url: raw.to_owned(),
+                    reason: "empty host after normalization",
+                });
+            }
+            (norm_h, 80, false)
         };
 
         let default_ws_path = if is_ws && !path_part.is_empty() && path_part != "/" {
@@ -196,8 +223,7 @@ impl UpstreamCdp {
         })
     }
 
-    /// Formats `<host>:<port>` (with IPv6 brackets when needed) for TCP dialing
-    /// and HTTP `Host` headers.
+    /// Formats `<host>:<port>` (with IPv6 brackets when needed) for TCP dialing.
     #[must_use]
     pub fn authority(&self) -> String {
         if self.is_ipv6 {
@@ -205,6 +231,30 @@ impl UpstreamCdp {
         } else {
             format!("{}:{}", self.host, self.port)
         }
+    }
+
+    /// Returns the HTTP `Host` header value sent to upstream Chromium.
+    ///
+    /// Chromium's DevTools HTTP/WS server rejects non-IP, non-`localhost` `Host`
+    /// headers as a DNS-rebinding defense (HTTP 500). When connecting across a
+    /// Docker bridge to a service name (e.g. `http://chromium:9223`), we dial
+    /// `chromium:9223` while sending `Host: localhost:9223` (DD-05 / INV-07).
+    #[must_use]
+    pub fn http_host_header(&self) -> String {
+        if self.is_ipv6
+            || self.host.parse::<IpAddr>().is_ok()
+            || self.host.eq_ignore_ascii_case("localhost")
+        {
+            self.authority()
+        } else {
+            format!("localhost:{}", self.port)
+        }
+    }
+
+    /// Returns `true` if the upstream host names a loopback or unspecified address.
+    #[must_use]
+    pub fn is_loopback(&self) -> bool {
+        is_loopback_or_unspecified_host(&self.host)
     }
 
     /// Builds the upstream WebSocket URL corresponding to a client WebSocket
@@ -260,6 +310,19 @@ pub trait CdpHook: Send + Sync {
     /// correlation (DD-02). Defaults to delegating to [`CdpHook::on_client_command`].
     fn on_client_command_for_conn(&self, _conn_id: u64, ctx: &CdpCommandContext) -> HookDecision {
         self.on_client_command(ctx)
+    }
+
+    /// Async variant of [`CdpHook::on_client_command_for_conn`] allowing optional
+    /// external webhook escalation (e.g. `TaintedSensitiveNav` on `Page.navigate`)
+    /// without holding internal mutexes across `.await`. Defaults to delegating
+    /// directly to [`CdpHook::on_client_command_for_conn`].
+    fn on_client_command_async<'a>(
+        &'a self,
+        conn_id: u64,
+        ctx: &'a CdpCommandContext,
+    ) -> Pin<Box<dyn Future<Output = HookDecision> + Send + 'a>> {
+        let decision = self.on_client_command_for_conn(conn_id, ctx);
+        Box::pin(async move { decision })
     }
 
     /// Invoked on every upstream Chromium -> client CDP text frame.
@@ -348,10 +411,187 @@ impl Drop for CdpProxyHandle {
 
 struct CdpState {
     local_addr: SocketAddr,
+    public_host: Option<String>,
     upstream: UpstreamCdp,
     config: Arc<PolicyConfig>,
     hook: Arc<dyn CdpHook>,
     audit: Arc<dyn AuditSink>,
+}
+
+fn is_unspecified_ipv6_or_zero_net(v6: Ipv6Addr) -> bool {
+    if v6.is_unspecified() {
+        return true;
+    }
+    if v6.is_loopback() {
+        return false;
+    }
+    if let Some(v4) = v6.to_ipv4_mapped() {
+        return v4.octets()[0] == 0;
+    }
+    let segs = v6.segments();
+    // Reject IPv4-compatible ::/96 (excluding ::1) and NAT64 64:ff9b::/96
+    // embeddings of IPv4 0.0.0.0/8 (F-005).
+    if segs[0..6] == [0, 0, 0, 0, 0, 0] || segs[0..6] == [0x0064, 0xff9b, 0, 0, 0, 0] {
+        let bytes = v6.octets();
+        return bytes[12] == 0;
+    }
+    false
+}
+
+/// Validates a `--cdp-public-host` or HTTP `Host` authority for `/json/*`
+/// discovery rewriting.
+///
+/// Rejects empty values, whitespace/control chars, userinfo (`@`), schemes,
+/// paths, port `0`, invalid hostnames, non-canonical numeric IPv4 encodings
+/// (`0`, `0x0`, `0000.0.0.0`, `0177.0.0.1`, `127.1`), IPv4 `0.0.0.0/8`, and
+/// IPv6 unspecified or IPv4-mapped/compatible/NAT64 `0.0.0.0/8` addresses
+/// (F-005). When `default_port` is `Some(p)` and the input omits a port, `:p`
+/// is appended automatically.
+pub fn validate_public_authority(raw: &str, default_port: Option<u16>) -> Result<String, CdpError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'@' | b'/' | b'\\' | b'?' | b'#'))
+    {
+        return Err(CdpError::InvalidPublicHost {
+            host: raw.to_owned(),
+            reason: "empty or contains forbidden whitespace, control, userinfo, or path characters",
+        });
+    }
+
+    if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((ip_part, after)) = rest.split_once(']') else {
+            return Err(CdpError::InvalidPublicHost {
+                host: raw.to_owned(),
+                reason: "unclosed IPv6 bracket",
+            });
+        };
+        if ip_part.contains('%') {
+            return Err(CdpError::InvalidPublicHost {
+                host: raw.to_owned(),
+                reason: "IPv6 zone IDs are forbidden",
+            });
+        }
+        let v6: Ipv6Addr = ip_part.parse().map_err(|_| CdpError::InvalidPublicHost {
+            host: raw.to_owned(),
+            reason: "invalid IPv6 literal",
+        })?;
+        if is_unspecified_ipv6_or_zero_net(v6) {
+            return Err(CdpError::InvalidPublicHost {
+                host: raw.to_owned(),
+                reason:
+                    "unspecified IPv6 or embedded 0.0.0.0/8 address is not reachable by clients",
+            });
+        }
+        let port = if after.is_empty() {
+            default_port
+        } else if let Some(p_str) = after.strip_prefix(':') {
+            Some(
+                parse_nonzero_port(p_str).ok_or_else(|| CdpError::InvalidPublicHost {
+                    host: raw.to_owned(),
+                    reason: "invalid port (must be 1..=65535)",
+                })?,
+            )
+        } else {
+            return Err(CdpError::InvalidPublicHost {
+                host: raw.to_owned(),
+                reason: "unexpected characters after IPv6 bracket",
+            });
+        };
+        return Ok(match port {
+            Some(p) => format!("[{v6}]:{p}"),
+            None => format!("[{v6}]"),
+        });
+    }
+
+    if trimmed.contains(['[', ']']) {
+        return Err(CdpError::InvalidPublicHost {
+            host: raw.to_owned(),
+            reason: "malformed IPv6 bracket",
+        });
+    }
+
+    // Bare unbracketed IPv6 literal (e.g. `::1` passed to `--cdp-public-host`).
+    if let Ok(v6) = trimmed.parse::<Ipv6Addr>() {
+        if is_unspecified_ipv6_or_zero_net(v6) {
+            return Err(CdpError::InvalidPublicHost {
+                host: raw.to_owned(),
+                reason:
+                    "unspecified IPv6 or embedded 0.0.0.0/8 address is not reachable by clients",
+            });
+        }
+        return Ok(match default_port {
+            Some(p) => format!("[{v6}]:{p}"),
+            None => format!("[{v6}]"),
+        });
+    }
+
+    let (raw_host, port) = if let Some((h, p)) = trimmed.rsplit_once(':') {
+        if h.is_empty() || h.contains(':') {
+            return Err(CdpError::InvalidPublicHost {
+                host: raw.to_owned(),
+                reason: "malformed host:port authority",
+            });
+        }
+        let parsed_port = parse_nonzero_port(p).ok_or_else(|| CdpError::InvalidPublicHost {
+            host: raw.to_owned(),
+            reason: "invalid port (must be 1..=65535)",
+        })?;
+        (h, Some(parsed_port))
+    } else {
+        (trimmed, default_port)
+    };
+
+    if is_non_canonical_numeric_ipv4(raw_host) {
+        return Err(CdpError::InvalidPublicHost {
+            host: raw.to_owned(),
+            reason: "non-canonical numeric IPv4 encoding is forbidden",
+        });
+    }
+
+    let norm = normalize_host(raw_host);
+    if let Ok(v4) = norm.parse::<Ipv4Addr>() {
+        if raw_host.ends_with('.') {
+            return Err(CdpError::InvalidPublicHost {
+                host: raw.to_owned(),
+                reason: "trailing-dot IPv4 literal is forbidden",
+            });
+        }
+        if v4.octets()[0] == 0 {
+            return Err(CdpError::InvalidPublicHost {
+                host: raw.to_owned(),
+                reason: "unspecified IPv4 address in 0.0.0.0/8 is not reachable by clients",
+            });
+        }
+        return Ok(match port {
+            Some(p) => format!("{v4}:{p}"),
+            None => v4.to_string(),
+        });
+    }
+
+    if norm.is_empty()
+        || norm.len() > 253
+        || norm.split('.').any(|label| {
+            label.is_empty()
+                || label.len() > 63
+                || label.starts_with('-')
+                || label.ends_with('-')
+                || !label
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        })
+    {
+        return Err(CdpError::InvalidPublicHost {
+            host: raw.to_owned(),
+            reason: "invalid hostname",
+        });
+    }
+
+    Ok(match port {
+        Some(p) => format!("{norm}:{p}"),
+        None => norm,
+    })
 }
 
 impl CdpProxy {
@@ -363,6 +603,25 @@ impl CdpProxy {
         hook: Arc<dyn CdpHook>,
         audit: Arc<dyn AuditSink>,
     ) -> Result<CdpProxyHandle, CdpError> {
+        Self::start_with_public_host(bind_addr, upstream, None, config, hook, audit).await
+    }
+
+    /// Binds and launches the unified HTTP `/json/*` + WebSocket CDP proxy with
+    /// an optional explicit `--cdp-public-host` authority for container-safe
+    /// `/json/*` discovery rewriting (DD-05 / INV-07).
+    pub async fn start_with_public_host(
+        bind_addr: SocketAddr,
+        upstream: UpstreamCdp,
+        public_host: Option<String>,
+        config: Arc<PolicyConfig>,
+        hook: Arc<dyn CdpHook>,
+        audit: Arc<dyn AuditSink>,
+    ) -> Result<CdpProxyHandle, CdpError> {
+        // Validate syntax before binding so invalid `--cdp-public-host` fails closed early.
+        if let Some(ref raw_pub) = public_host {
+            let _ = validate_public_authority(raw_pub, Some(1))?;
+        }
+
         let listener = TcpListener::bind(bind_addr)
             .await
             .map_err(|source| CdpError::Bind {
@@ -374,8 +633,17 @@ impl CdpProxy {
             source,
         })?;
 
+        let validated_public_host = match public_host {
+            Some(raw_pub) => Some(validate_public_authority(
+                &raw_pub,
+                Some(local_addr.port()),
+            )?),
+            None => None,
+        };
+
         let state = Arc::new(CdpState {
             local_addr,
+            public_host: validated_public_host,
             upstream,
             config,
             hook,
@@ -593,6 +861,27 @@ async fn handle_discovery_http_request(
         return json_status_response(StatusCode::NOT_FOUND, "cdp_http_path_not_found");
     }
 
+    let discovery_authority = match resolve_discovery_authority(
+        state.local_addr,
+        state.public_host.as_deref(),
+        req.headers(),
+    ) {
+        Ok(auth) => auth,
+        Err(_) => {
+            state.audit.record(
+                AuditEvent::new(
+                    AuditComponent::Cdp,
+                    AuditAction::Block,
+                    "cdp_invalid_discovery_host",
+                )
+                .with_method("GET")
+                .with_url(&path)
+                .with_status(StatusCode::BAD_REQUEST.as_u16()),
+            );
+            return json_status_response(StatusCode::BAD_REQUEST, "cdp_invalid_discovery_host");
+        }
+    };
+
     let upstream_path = req
         .uri()
         .path_and_query()
@@ -600,6 +889,7 @@ async fn handle_discovery_http_request(
         .unwrap_or_else(|| path.clone());
 
     let upstream_authority = state.upstream.authority();
+    let upstream_host_header = state.upstream.http_host_header();
     let upstream_tcp = match TcpStream::connect(&upstream_authority).await {
         Ok(s) => s,
         Err(_) => {
@@ -630,7 +920,7 @@ async fn handle_discovery_http_request(
     let out_req = match Request::builder()
         .method(Method::GET)
         .uri(up_uri)
-        .header(http::header::HOST, &upstream_authority)
+        .header(http::header::HOST, &upstream_host_header)
         .body(Full::new(Bytes::new()))
     {
         Ok(r) => r,
@@ -662,22 +952,23 @@ async fn handle_discovery_http_request(
             .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())));
     }
 
-    let rewritten = match rewrite_discovery_json(norm_path, &body_bytes, state.local_addr) {
-        Ok(bytes) => bytes,
-        Err(_) => {
-            state.audit.record(
-                AuditEvent::new(
-                    AuditComponent::Cdp,
-                    AuditAction::Block,
-                    "cdp_invalid_discovery_json",
-                )
-                .with_method("GET")
-                .with_url(&path)
-                .with_status(StatusCode::BAD_GATEWAY.as_u16()),
-            );
-            return json_status_response(StatusCode::BAD_GATEWAY, "cdp_invalid_discovery_json");
-        }
-    };
+    let rewritten =
+        match rewrite_discovery_json_for_authority(norm_path, &body_bytes, &discovery_authority) {
+            Ok(bytes) => bytes,
+            Err(_) => {
+                state.audit.record(
+                    AuditEvent::new(
+                        AuditComponent::Cdp,
+                        AuditAction::Block,
+                        "cdp_invalid_discovery_json",
+                    )
+                    .with_method("GET")
+                    .with_url(&path)
+                    .with_status(StatusCode::BAD_GATEWAY.as_u16()),
+                );
+                return json_status_response(StatusCode::BAD_GATEWAY, "cdp_invalid_discovery_json");
+            }
+        };
 
     state.audit.record(
         AuditEvent::new(AuditComponent::Cdp, AuditAction::Allow, "cdp_discovery")
@@ -697,6 +988,38 @@ async fn handle_discovery_http_request(
         .unwrap_or_else(|_| Response::new(Full::new(Bytes::new())))
 }
 
+fn resolve_discovery_authority(
+    local_addr: SocketAddr,
+    public_host: Option<&str>,
+    headers: &http::HeaderMap,
+) -> Result<String, CdpError> {
+    if let Some(auth) = public_host {
+        return Ok(auth.to_owned());
+    }
+    if !local_addr.ip().is_unspecified() {
+        return Ok(local_addr.to_string());
+    }
+    let mut host_vals = headers.get_all(http::header::HOST).iter();
+    let Some(first) = host_vals.next() else {
+        return Err(CdpError::InvalidPublicHost {
+            host: String::new(),
+            reason:
+                "missing Host header on unspecified (0.0.0.0/::) bind without --cdp-public-host",
+        });
+    };
+    if host_vals.next().is_some() {
+        return Err(CdpError::InvalidPublicHost {
+            host: String::new(),
+            reason: "duplicate Host headers rejected",
+        });
+    }
+    let raw_host = first.to_str().map_err(|_| CdpError::InvalidPublicHost {
+        host: String::new(),
+        reason: "non-UTF-8 Host header",
+    })?;
+    validate_public_authority(raw_host, None)
+}
+
 /// Rewrites `webSocketDebuggerUrl` (and `ws=` parameters inside
 /// `devtoolsFrontendUrl`) in `/json/version`, `/json/list`, and `/json`
 /// responses to point at `proxy_addr`, keeping `/json/protocol` untouched.
@@ -704,6 +1027,17 @@ pub fn rewrite_discovery_json(
     norm_path: &str,
     body: &[u8],
     proxy_addr: SocketAddr,
+) -> Result<Vec<u8>, CdpError> {
+    rewrite_discovery_json_for_authority(norm_path, body, &proxy_addr.to_string())
+}
+
+/// Authority-based variant of [`rewrite_discovery_json`] supporting explicit
+/// `--cdp-public-host` or validated HTTP `Host` headers (e.g. `browsesieve:9222`)
+/// when bound to `0.0.0.0` or `[::]` (DD-05 / INV-07).
+pub fn rewrite_discovery_json_for_authority(
+    norm_path: &str,
+    body: &[u8],
+    authority: &str,
 ) -> Result<Vec<u8>, CdpError> {
     if norm_path == "/json/protocol" {
         return Ok(body.to_vec());
@@ -717,7 +1051,7 @@ pub fn rewrite_discovery_json(
             let obj = parsed
                 .as_object_mut()
                 .ok_or_else(|| CdpError::InvalidDiscoveryJson("expected JSON object".to_owned()))?;
-            rewrite_target_object(obj, proxy_addr);
+            rewrite_target_object(obj, authority);
         }
         "/json/list" | "/json" => {
             let arr = parsed
@@ -725,7 +1059,7 @@ pub fn rewrite_discovery_json(
                 .ok_or_else(|| CdpError::InvalidDiscoveryJson("expected JSON array".to_owned()))?;
             for item in arr {
                 if let Some(obj) = item.as_object_mut() {
-                    rewrite_target_object(obj, proxy_addr);
+                    rewrite_target_object(obj, authority);
                 }
             }
         }
@@ -735,20 +1069,20 @@ pub fn rewrite_discovery_json(
     serde_json::to_vec(&parsed).map_err(|e| CdpError::InvalidDiscoveryJson(e.to_string()))
 }
 
-fn rewrite_target_object(obj: &mut serde_json::Map<String, Value>, proxy_addr: SocketAddr) {
+fn rewrite_target_object(obj: &mut serde_json::Map<String, Value>, authority: &str) {
     if let Some(Value::String(ws_url)) = obj.get_mut("webSocketDebuggerUrl") {
-        if let Some(rewritten) = rewrite_ws_debugger_url(ws_url, proxy_addr) {
+        if let Some(rewritten) = rewrite_ws_debugger_url(ws_url, authority) {
             *ws_url = rewritten;
         }
     }
     if let Some(Value::String(frontend_url)) = obj.get_mut("devtoolsFrontendUrl") {
-        if let Some(rewritten) = rewrite_devtools_frontend_url(frontend_url, proxy_addr) {
+        if let Some(rewritten) = rewrite_devtools_frontend_url(frontend_url, authority) {
             *frontend_url = rewritten;
         }
     }
 }
 
-fn rewrite_ws_debugger_url(orig: &str, proxy_addr: SocketAddr) -> Option<String> {
+fn rewrite_ws_debugger_url(orig: &str, authority: &str) -> Option<String> {
     let (_scheme, rest) = orig.split_once("://")?;
     let path_start = rest.find(['/', '?']).unwrap_or(rest.len());
     let path_and_query = &rest[path_start..];
@@ -757,10 +1091,10 @@ fn rewrite_ws_debugger_url(orig: &str, proxy_addr: SocketAddr) -> Option<String>
     } else {
         path_and_query
     };
-    Some(format!("ws://{proxy_addr}{norm_path}"))
+    Some(format!("ws://{authority}{norm_path}"))
 }
 
-fn rewrite_devtools_frontend_url(orig: &str, proxy_addr: SocketAddr) -> Option<String> {
+fn rewrite_devtools_frontend_url(orig: &str, authority: &str) -> Option<String> {
     let idx = orig.find("ws=")?;
     let prefix = &orig[..idx + 3];
     let after_ws = &orig[idx + 3..];
@@ -769,7 +1103,7 @@ fn rewrite_devtools_frontend_url(orig: &str, proxy_addr: SocketAddr) -> Option<S
     let suffix = &after_ws[end_of_param..];
     let path_start = ws_val.find('/').unwrap_or(ws_val.len());
     let path_part = &ws_val[path_start..];
-    Some(format!("{prefix}{proxy_addr}{path_part}{suffix}"))
+    Some(format!("{prefix}{authority}{path_part}{suffix}"))
 }
 
 async fn handle_ws_connection(stream: PrefixedStream<TcpStream>, state: Arc<CdpState>) {
@@ -801,8 +1135,24 @@ async fn handle_ws_connection(stream: PrefixedStream<TcpStream>, state: Arc<CdpS
         .map(|g| g.clone())
         .unwrap_or_else(|_| "/".to_owned());
     let upstream_ws_url = state.upstream.ws_url_for_path(&client_path);
+    let upstream_ws_req = match upstream_ws_url.as_str().into_client_request() {
+        Ok(mut req) => {
+            if let Ok(hv) = http::HeaderValue::from_str(&state.upstream.http_host_header()) {
+                req.headers_mut().insert(http::header::HOST, hv);
+            }
+            req
+        }
+        Err(_) => {
+            let mut client = ws_client;
+            let err_frame =
+                build_jsonrpc_error(None, None, -32001, "Invalid upstream CDP WebSocket request");
+            let _ = client.send(Message::Text(err_frame.into())).await;
+            let _ = client.close(None).await;
+            return;
+        }
+    };
 
-    let (ws_upstream, _resp) = match tokio_tungstenite::connect_async(&upstream_ws_url).await {
+    let (ws_upstream, _resp) = match tokio_tungstenite::connect_async(upstream_ws_req).await {
         Ok(pair) => pair,
         Err(_) => {
             let mut client = ws_client;
@@ -862,13 +1212,15 @@ async fn handle_ws_connection(stream: PrefixedStream<TcpStream>, state: Arc<CdpS
     while let Some(Ok(msg)) = client_stream.next().await {
         match msg {
             Message::Text(text) => {
-                match evaluate_client_cdp_frame_for_conn(
+                match evaluate_client_cdp_frame_for_conn_async(
                     conn_id,
                     text.as_str(),
                     &state.config,
                     state.hook.as_ref(),
                     state.audit.as_ref(),
-                ) {
+                )
+                .await
+                {
                     CdpFrameDisposition::Forward => {
                         if upstream_sink.send(Message::Text(text)).await.is_err() {
                             break;
@@ -972,31 +1324,58 @@ pub fn evaluate_client_cdp_frame_for_conn(
     evaluate_cdp_frame_depth(conn_id, raw_text, config, hook, audit, 0, None, None)
 }
 
-#[allow(clippy::too_many_arguments)]
-fn evaluate_cdp_frame_depth(
+/// Async connection-scoped variant of [`evaluate_client_cdp_frame`] invoking
+/// [`CdpHook::on_client_command_async`] so optional webhook escalation can await
+/// I/O without holding internal firewall locks.
+pub async fn evaluate_client_cdp_frame_for_conn_async(
     conn_id: u64,
     raw_text: &str,
     config: &PolicyConfig,
     hook: &dyn CdpHook,
     audit: &dyn AuditSink,
+) -> CdpFrameDisposition {
+    evaluate_cdp_frame_depth_async(conn_id, raw_text, config, hook, audit, 0, None, None).await
+}
+
+struct PreparedCdpFrame {
+    parsed: Value,
+    id: Option<Value>,
+    session_id: Option<String>,
+    method: String,
+    audited: bool,
+    ctx: CdpCommandContext,
+}
+
+struct NestedSendMessage<'a> {
+    inner_msg: &'a str,
+    nested_sid: Option<&'a str>,
+    nested_target_id: Option<&'a str>,
+}
+
+/// Shared pre-hook CDP JSON-RPC frame parser, syntax validator, and static
+/// policy gate invoked by both sync and async frame evaluators (F-004).
+fn prepare_cdp_frame(
+    raw_text: &str,
+    config: &PolicyConfig,
+    audit: &dyn AuditSink,
     depth: usize,
     inherited_session_id: Option<&str>,
     inherited_target_id: Option<&str>,
-) -> CdpFrameDisposition {
+) -> Result<PreparedCdpFrame, CdpFrameDisposition> {
     if depth >= MAX_CDP_NESTING_DEPTH {
         audit.record(AuditEvent::new(
             AuditComponent::Cdp,
             AuditAction::Block,
             "cdp_nested_depth_exceeded",
         ));
-        return CdpFrameDisposition::Reject {
+        return Err(CdpFrameDisposition::Reject {
             error_json: build_jsonrpc_error(
                 None,
                 inherited_session_id,
                 -32000,
                 "Blocked by browsesieve: CDP Target.sendMessageToTarget nesting depth exceeded",
             ),
-        };
+        });
     }
 
     let parsed: Value = match serde_json::from_str(raw_text) {
@@ -1007,14 +1386,14 @@ fn evaluate_cdp_frame_depth(
                 AuditAction::Block,
                 "cdp_malformed_json",
             ));
-            return CdpFrameDisposition::Reject {
+            return Err(CdpFrameDisposition::Reject {
                 error_json: build_jsonrpc_error(
                     None,
                     inherited_session_id,
                     -32700,
                     "Malformed CDP JSON rejected by browsesieve",
                 ),
-            };
+            });
         }
     };
 
@@ -1024,14 +1403,14 @@ fn evaluate_cdp_frame_depth(
             AuditAction::Block,
             "cdp_malformed_json",
         ));
-        return CdpFrameDisposition::Reject {
+        return Err(CdpFrameDisposition::Reject {
             error_json: build_jsonrpc_error(
                 None,
                 inherited_session_id,
                 -32600,
                 "Invalid CDP JSON-RPC frame: expected JSON object",
             ),
-        };
+        });
     };
 
     let id = obj.get("id").cloned();
@@ -1045,18 +1424,18 @@ fn evaluate_cdp_frame_depth(
                 AuditAction::Block,
                 "cdp_invalid_session_id",
             ));
-            return CdpFrameDisposition::Reject {
+            return Err(CdpFrameDisposition::Reject {
                 error_json: build_jsonrpc_error(
                     id,
                     inherited_session_id,
                     -32600,
                     "Invalid CDP sessionId: expected string",
                 ),
-            };
+            });
         }
     };
 
-    let Some(method) = obj.get("method").and_then(Value::as_str) else {
+    let Some(method_str) = obj.get("method").and_then(Value::as_str) else {
         let mut ev = AuditEvent::new(
             AuditComponent::Cdp,
             AuditAction::Block,
@@ -1066,59 +1445,59 @@ fn evaluate_cdp_frame_depth(
             ev = ev.with_session_id(sid);
         }
         audit.record(ev);
-        return CdpFrameDisposition::Reject {
+        return Err(CdpFrameDisposition::Reject {
             error_json: build_jsonrpc_error(
                 id,
                 session_id.as_deref(),
                 -32600,
                 "Invalid CDP frame: missing string method",
             ),
-        };
+        });
     };
 
-    if !is_valid_cdp_method_name(method) {
+    if !is_valid_cdp_method_name(method_str) {
         let mut ev = AuditEvent::new(
             AuditComponent::Cdp,
             AuditAction::Block,
             "cdp_invalid_method",
         )
-        .with_method(method);
+        .with_method(method_str);
         if let Some(ref sid) = session_id {
             ev = ev.with_session_id(sid);
         }
         audit.record(ev);
-        return CdpFrameDisposition::Reject {
+        return Err(CdpFrameDisposition::Reject {
             error_json: build_jsonrpc_error(
                 id,
                 session_id.as_deref(),
                 -32600,
-                &format!("Invalid CDP method name rejected by browsesieve: {method}"),
+                &format!("Invalid CDP method name rejected by browsesieve: {method_str}"),
             ),
-        };
+        });
     }
 
     let mut audited = false;
-    match config.evaluate_cdp_method(method) {
+    match config.evaluate_cdp_method(method_str) {
         CdpMethodPolicyDecision::Deny(reason) => {
             let mut ev = AuditEvent::new(AuditComponent::Cdp, AuditAction::Block, reason)
-                .with_method(method);
+                .with_method(method_str);
             if let Some(ref sid) = session_id {
                 ev = ev.with_session_id(sid);
             }
             audit.record(ev);
-            return CdpFrameDisposition::Reject {
+            return Err(CdpFrameDisposition::Reject {
                 error_json: build_jsonrpc_error(
                     id,
                     session_id.as_deref(),
                     -32000,
-                    &format!("Blocked by browsesieve CDP policy: {method} ({reason})"),
+                    &format!("Blocked by browsesieve CDP policy: {method_str} ({reason})"),
                 ),
-            };
+            });
         }
         CdpMethodPolicyDecision::Audit(reason) => {
             audited = true;
             let mut ev = AuditEvent::new(AuditComponent::Cdp, AuditAction::Audit, reason)
-                .with_method(method);
+                .with_method(method_str);
             if let Some(ref sid) = session_id {
                 ev = ev.with_session_id(sid);
             }
@@ -1127,126 +1506,278 @@ fn evaluate_cdp_frame_depth(
         CdpMethodPolicyDecision::Allow => {}
     }
 
+    let method = method_str.to_owned();
     let params = obj.get("params").cloned();
     let ctx = CdpCommandContext {
         id: id.clone(),
         session_id: session_id.clone(),
         target_id: inherited_target_id.map(str::to_owned),
-        method: method.to_owned(),
-        params: params.clone(),
+        method: method.clone(),
+        params,
         nested_in_send_message: depth > 0,
     };
-    match hook.on_client_command_for_conn(conn_id, &ctx) {
-        HookDecision::Allow => {}
+
+    Ok(PreparedCdpFrame {
+        parsed,
+        id,
+        session_id,
+        method,
+        audited,
+        ctx,
+    })
+}
+
+/// Applies a [`HookDecision`] produced by [`CdpHook`] and emits the matching
+/// audit event (shared across sync and async CDP frame evaluators).
+fn apply_cdp_hook_decision(
+    decision: HookDecision,
+    frame: &mut PreparedCdpFrame,
+    audit: &dyn AuditSink,
+) -> Result<(), CdpFrameDisposition> {
+    match decision {
+        HookDecision::Allow => Ok(()),
         HookDecision::Audit { reason } => {
-            audited = true;
+            frame.audited = true;
             let mut ev = AuditEvent::new(AuditComponent::Cdp, AuditAction::Audit, reason)
-                .with_method(method);
-            if let Some(ref sid) = session_id {
+                .with_method(&frame.method);
+            if let Some(ref sid) = frame.session_id {
                 ev = ev.with_session_id(sid);
             }
             audit.record(ev);
+            Ok(())
         }
         HookDecision::Deny { reason } => {
             let mut ev = AuditEvent::new(AuditComponent::Cdp, AuditAction::Block, &reason)
-                .with_method(method);
-            if let Some(ref sid) = session_id {
+                .with_method(&frame.method);
+            if let Some(ref sid) = frame.session_id {
                 ev = ev.with_session_id(sid);
             }
             audit.record(ev);
-            return CdpFrameDisposition::Reject {
+            Err(CdpFrameDisposition::Reject {
                 error_json: build_jsonrpc_error(
-                    id,
-                    session_id.as_deref(),
+                    frame.id.clone(),
+                    frame.session_id.as_deref(),
                     -32000,
-                    &format!("Blocked by browsesieve CDP hook: {method} ({reason})"),
+                    &format!(
+                        "Blocked by browsesieve CDP hook: {} ({reason})",
+                        frame.method
+                    ),
                 ),
-            };
+            })
         }
     }
+}
 
-    // Recursively unwrap and gate `Target.sendMessageToTarget` inner JSON payload.
-    if method == "Target.sendMessageToTarget" {
-        let Some(params_obj) = obj.get("params").and_then(Value::as_object) else {
-            audit.record(
-                AuditEvent::new(
-                    AuditComponent::Cdp,
-                    AuditAction::Block,
-                    "cdp_malformed_nested_message",
-                )
-                .with_method(method),
-            );
-            return CdpFrameDisposition::Reject {
-                error_json: build_jsonrpc_error(
-                    id,
-                    session_id.as_deref(),
-                    -32602,
-                    "Invalid Target.sendMessageToTarget: missing params object",
-                ),
-            };
-        };
-        let Some(inner_msg) = params_obj.get("message").and_then(Value::as_str) else {
-            audit.record(
-                AuditEvent::new(
-                    AuditComponent::Cdp,
-                    AuditAction::Block,
-                    "cdp_malformed_nested_message",
-                )
-                .with_method(method),
-            );
-            return CdpFrameDisposition::Reject {
-                error_json: build_jsonrpc_error(
-                    id,
-                    session_id.as_deref(),
-                    -32602,
-                    "Invalid Target.sendMessageToTarget: missing params.message string",
-                ),
-            };
-        };
-        // Do NOT inherit the outer flattened `session_id` into `Target.sendMessageToTarget`:
-        // when `params.sessionId` is omitted and `params.targetId` addresses another target,
-        // inheriting an outer clean session would misattribute the inner command (SEC-04).
-        let nested_sid = params_obj.get("sessionId").and_then(Value::as_str);
-        let nested_target_id = params_obj
-            .get("targetId")
-            .and_then(Value::as_str)
-            .or(inherited_target_id);
-
-        if let CdpFrameDisposition::Reject { error_json } = evaluate_cdp_frame_depth(
-            conn_id,
-            inner_msg,
-            config,
-            hook,
-            audit,
-            depth + 1,
-            nested_sid,
-            nested_target_id,
-        ) {
-            // Extract inner error message and wrap cleanly under the outer command id/sessionId.
-            let inner_msg_text = serde_json::from_str::<Value>(&error_json)
-                .ok()
-                .and_then(|v| {
-                    v.get("error")
-                        .and_then(|e| e.get("message"))
-                        .and_then(Value::as_str)
-                        .map(str::to_owned)
-                })
-                .unwrap_or_else(|| "Blocked nested Target.sendMessageToTarget payload".to_owned());
-            return CdpFrameDisposition::Reject {
-                error_json: build_jsonrpc_error(id, session_id.as_deref(), -32000, &inner_msg_text),
-            };
-        }
+/// Extracts and validates the inner JSON payload of `Target.sendMessageToTarget`
+/// while preserving strict session non-inheritance (SEC-04).
+fn extract_nested_send_message<'a>(
+    frame: &'a PreparedCdpFrame,
+    inherited_target_id: Option<&'a str>,
+    audit: &dyn AuditSink,
+) -> Result<Option<NestedSendMessage<'a>>, CdpFrameDisposition> {
+    if frame.method != "Target.sendMessageToTarget" {
+        return Ok(None);
     }
 
-    if !audited && depth == 0 {
-        let mut ev =
-            AuditEvent::new(AuditComponent::Cdp, AuditAction::Allow, "ok").with_method(method);
-        if let Some(ref sid) = session_id {
+    let Some(params_obj) = frame
+        .parsed
+        .as_object()
+        .and_then(|o| o.get("params"))
+        .and_then(Value::as_object)
+    else {
+        audit.record(
+            AuditEvent::new(
+                AuditComponent::Cdp,
+                AuditAction::Block,
+                "cdp_malformed_nested_message",
+            )
+            .with_method(&frame.method),
+        );
+        return Err(CdpFrameDisposition::Reject {
+            error_json: build_jsonrpc_error(
+                frame.id.clone(),
+                frame.session_id.as_deref(),
+                -32602,
+                "Invalid Target.sendMessageToTarget: missing params object",
+            ),
+        });
+    };
+
+    let Some(inner_msg) = params_obj.get("message").and_then(Value::as_str) else {
+        audit.record(
+            AuditEvent::new(
+                AuditComponent::Cdp,
+                AuditAction::Block,
+                "cdp_malformed_nested_message",
+            )
+            .with_method(&frame.method),
+        );
+        return Err(CdpFrameDisposition::Reject {
+            error_json: build_jsonrpc_error(
+                frame.id.clone(),
+                frame.session_id.as_deref(),
+                -32602,
+                "Invalid Target.sendMessageToTarget: missing params.message string",
+            ),
+        });
+    };
+
+    // Do NOT inherit the outer flattened `session_id` into `Target.sendMessageToTarget`:
+    // when `params.sessionId` is omitted and `params.targetId` addresses another target,
+    // inheriting an outer clean session would misattribute the inner command (SEC-04).
+    let nested_sid = params_obj.get("sessionId").and_then(Value::as_str);
+    let nested_target_id = params_obj
+        .get("targetId")
+        .and_then(Value::as_str)
+        .or(inherited_target_id);
+
+    Ok(Some(NestedSendMessage {
+        inner_msg,
+        nested_sid,
+        nested_target_id,
+    }))
+}
+
+fn wrap_nested_cdp_rejection(
+    frame: &PreparedCdpFrame,
+    inner_error_json: &str,
+) -> CdpFrameDisposition {
+    let inner_msg_text = serde_json::from_str::<Value>(inner_error_json)
+        .ok()
+        .and_then(|v| {
+            v.get("error")
+                .and_then(|e| e.get("message"))
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+        })
+        .unwrap_or_else(|| "Blocked nested Target.sendMessageToTarget payload".to_owned());
+    CdpFrameDisposition::Reject {
+        error_json: build_jsonrpc_error(
+            frame.id.clone(),
+            frame.session_id.as_deref(),
+            -32000,
+            &inner_msg_text,
+        ),
+    }
+}
+
+fn record_cdp_allow_if_needed(frame: &PreparedCdpFrame, depth: usize, audit: &dyn AuditSink) {
+    if !frame.audited && depth == 0 {
+        let mut ev = AuditEvent::new(AuditComponent::Cdp, AuditAction::Allow, "ok")
+            .with_method(&frame.method);
+        if let Some(ref sid) = frame.session_id {
             ev = ev.with_session_id(sid);
         }
         audit.record(ev);
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+fn evaluate_cdp_frame_depth_async<'a, 'b>(
+    conn_id: u64,
+    raw_text: &'b str,
+    config: &'a PolicyConfig,
+    hook: &'a dyn CdpHook,
+    audit: &'a dyn AuditSink,
+    depth: usize,
+    inherited_session_id: Option<&'b str>,
+    inherited_target_id: Option<&'b str>,
+) -> Pin<Box<dyn Future<Output = CdpFrameDisposition> + Send + 'b>>
+where
+    'a: 'b,
+{
+    Box::pin(async move {
+        let mut frame = match prepare_cdp_frame(
+            raw_text,
+            config,
+            audit,
+            depth,
+            inherited_session_id,
+            inherited_target_id,
+        ) {
+            Ok(f) => f,
+            Err(reject) => return reject,
+        };
+
+        let decision = hook.on_client_command_async(conn_id, &frame.ctx).await;
+        if let Err(reject) = apply_cdp_hook_decision(decision, &mut frame, audit) {
+            return reject;
+        }
+
+        match extract_nested_send_message(&frame, inherited_target_id, audit) {
+            Ok(Some(nested)) => {
+                if let CdpFrameDisposition::Reject { error_json } = evaluate_cdp_frame_depth_async(
+                    conn_id,
+                    nested.inner_msg,
+                    config,
+                    hook,
+                    audit,
+                    depth + 1,
+                    nested.nested_sid,
+                    nested.nested_target_id,
+                )
+                .await
+                {
+                    return wrap_nested_cdp_rejection(&frame, &error_json);
+                }
+            }
+            Ok(None) => {}
+            Err(reject) => return reject,
+        }
+
+        record_cdp_allow_if_needed(&frame, depth, audit);
+        CdpFrameDisposition::Forward
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn evaluate_cdp_frame_depth(
+    conn_id: u64,
+    raw_text: &str,
+    config: &PolicyConfig,
+    hook: &dyn CdpHook,
+    audit: &dyn AuditSink,
+    depth: usize,
+    inherited_session_id: Option<&str>,
+    inherited_target_id: Option<&str>,
+) -> CdpFrameDisposition {
+    let mut frame = match prepare_cdp_frame(
+        raw_text,
+        config,
+        audit,
+        depth,
+        inherited_session_id,
+        inherited_target_id,
+    ) {
+        Ok(f) => f,
+        Err(reject) => return reject,
+    };
+
+    let decision = hook.on_client_command_for_conn(conn_id, &frame.ctx);
+    if let Err(reject) = apply_cdp_hook_decision(decision, &mut frame, audit) {
+        return reject;
+    }
+
+    match extract_nested_send_message(&frame, inherited_target_id, audit) {
+        Ok(Some(nested)) => {
+            if let CdpFrameDisposition::Reject { error_json } = evaluate_cdp_frame_depth(
+                conn_id,
+                nested.inner_msg,
+                config,
+                hook,
+                audit,
+                depth + 1,
+                nested.nested_sid,
+                nested.nested_target_id,
+            ) {
+                return wrap_nested_cdp_rejection(&frame, &error_json);
+            }
+        }
+        Ok(None) => {}
+        Err(reject) => return reject,
+    }
+
+    record_cdp_allow_if_needed(&frame, depth, audit);
     CdpFrameDisposition::Forward
 }
 
@@ -1684,6 +2215,122 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| { e.action == AuditAction::Audit && e.reason == "m2_nav_audited" }));
+    }
+
+    // Regression caught (INV-07): Non-IP non-localhost upstream CDP endpoints
+    // must send Host: localhost:<port> while IP/localhost upstreams preserve
+    // their authority, and 0.0.0.0/:: binds must rewrite discovery JSON using
+    // --cdp-public-host or strictly validated Host headers (HTTP 400 otherwise).
+    #[test]
+    fn container_safe_cdp_discovery_host_header_and_authority_rewriting() {
+        let docker_up = UpstreamCdp::from_url("http://chromium:9223").unwrap();
+        assert_eq!(docker_up.authority(), "chromium:9223");
+        assert_eq!(docker_up.http_host_header(), "localhost:9223");
+        assert!(!docker_up.is_loopback());
+
+        let ip_up = UpstreamCdp::from_url("http://127.0.0.1:9223").unwrap();
+        assert_eq!(ip_up.http_host_header(), "127.0.0.1:9223");
+        assert!(ip_up.is_loopback());
+
+        let v6_up = UpstreamCdp::from_url("http://[::1]:9223").unwrap();
+        assert_eq!(v6_up.http_host_header(), "[::1]:9223");
+        assert!(v6_up.is_loopback());
+
+        let lh_up = UpstreamCdp::from_url("http://localhost:9223").unwrap();
+        assert_eq!(lh_up.http_host_header(), "localhost:9223");
+        assert!(lh_up.is_loopback());
+
+        // F-005: Trailing dot normalization ensures `http://localhost.:9223` is
+        // classified as loopback for self-port protection.
+        let lh_dot_up = UpstreamCdp::from_url("http://localhost.:9223").unwrap();
+        assert_eq!(lh_dot_up.host, "localhost");
+        assert!(lh_dot_up.is_loopback());
+        assert_eq!(lh_dot_up.http_host_header(), "localhost:9223");
+        assert!(UpstreamCdp::from_url("http://.:9223").is_err());
+
+        assert_eq!(
+            validate_public_authority("browsesieve", Some(9222)).unwrap(),
+            "browsesieve:9222"
+        );
+        assert_eq!(
+            validate_public_authority("browsesieve:19222", Some(9222)).unwrap(),
+            "browsesieve:19222"
+        );
+        assert_eq!(
+            validate_public_authority("[::1]", Some(9222)).unwrap(),
+            "[::1]:9222"
+        );
+        assert_eq!(
+            validate_public_authority("::1", Some(9222)).unwrap(),
+            "[::1]:9222"
+        );
+        for bad in [
+            "",
+            "0.0.0.0:9222",
+            "0.0.0.0.:9222",
+            "0.0.0.0.",
+            "0.1.2.3:9222",
+            "0.1.2.3.:9222",
+            "127.0.0.1.:9222",
+            "0:9222",
+            "0x0:9222",
+            "0000.0.0.0:9222",
+            "0177.0.0.1:9222",
+            "2130706433:9222",
+            "127.1:9222",
+            "[::]:9222",
+            "::",
+            "[::ffff:0.0.0.0]:9222",
+            "[::ffff:0.1.2.3]:9222",
+            "::ffff:0.0.0.0",
+            "[::0.1.2.3]:9222",
+            "[64:ff9b::0.0.0.0]:9222",
+            "[64:ff9b::0.1.2.3]:9222",
+            "user@browsesieve:9222",
+            "browsesieve:0",
+            "browsesieve/path",
+            "bad host:9222",
+        ] {
+            assert!(
+                validate_public_authority(bad, Some(9222)).is_err(),
+                "expected InvalidPublicHost for '{bad}'"
+            );
+        }
+
+        let any_bind: SocketAddr = "0.0.0.0:9222".parse().unwrap();
+        let empty_headers = http::HeaderMap::new();
+        assert!(resolve_discovery_authority(any_bind, None, &empty_headers).is_err());
+
+        let mut bad_headers = http::HeaderMap::new();
+        bad_headers.insert(
+            http::header::HOST,
+            http::HeaderValue::from_static("0.0.0.0:9222"),
+        );
+        assert!(resolve_discovery_authority(any_bind, None, &bad_headers).is_err());
+
+        let mut ok_headers = http::HeaderMap::new();
+        ok_headers.insert(
+            http::header::HOST,
+            http::HeaderValue::from_static("browsesieve:9222"),
+        );
+        assert_eq!(
+            resolve_discovery_authority(any_bind, None, &ok_headers).unwrap(),
+            "browsesieve:9222"
+        );
+        assert_eq!(
+            resolve_discovery_authority(any_bind, Some("public-cdp:9222"), &empty_headers).unwrap(),
+            "public-cdp:9222"
+        );
+
+        let version_in = br#"{"Browser":"Chrome/130","webSocketDebuggerUrl":"ws://chromium:9223/devtools/browser/abc"}"#;
+        let version_out =
+            rewrite_discovery_json_for_authority("/json/version", version_in, "browsesieve:9222")
+                .unwrap();
+        let v: Value = serde_json::from_slice(&version_out).unwrap();
+        assert_eq!(
+            v["webSocketDebuggerUrl"],
+            "ws://browsesieve:9222/devtools/browser/abc"
+        );
     }
 
     // Regression caught: Arbitrary malformed JSON and fuzzed strings must fail

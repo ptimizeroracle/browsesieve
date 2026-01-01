@@ -37,6 +37,24 @@ pub const MAX_SEED_CANARY_BYTES: usize = 256;
 /// Maximum number of configured `taint.seed_canaries` entries (matches fixed scanner capacity).
 pub const MAX_SEED_CANARIES: usize = 16;
 
+/// Minimum allowed `webhook.timeout_ms` (50 ms).
+pub const MIN_WEBHOOK_TIMEOUT_MS: u64 = 50;
+
+/// Maximum allowed `webhook.timeout_ms` (30 seconds).
+pub const MAX_WEBHOOK_TIMEOUT_MS: u64 = 30_000;
+
+/// Default `webhook.timeout_ms` (2 seconds).
+pub const DEFAULT_WEBHOOK_TIMEOUT_MS: u64 = 2_000;
+
+/// Minimum allowed `webhook.max_response_bytes` (256 bytes).
+pub const MIN_WEBHOOK_RESPONSE_BYTES: usize = 256;
+
+/// Maximum allowed `webhook.max_response_bytes` (64 KiB).
+pub const MAX_WEBHOOK_RESPONSE_BYTES: usize = 65_536;
+
+/// Default `webhook.max_response_bytes` (16 KiB).
+pub const DEFAULT_WEBHOOK_RESPONSE_BYTES: usize = 16_384;
+
 /// Security trust tier assigned to a browser origin (BS-008).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(not(kani), derive(Debug))]
@@ -52,12 +70,34 @@ pub enum OriginTier {
     UntrustedExternal = 3,
 }
 
+impl OriginTier {
+    /// Canonical snake_case representation safe for redacted audit and webhook metadata.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::TrustedSensitive => "trusted_sensitive",
+            Self::LocalInternal => "local_internal",
+            Self::TrustedPublic => "trusted_public",
+            Self::UntrustedExternal => "untrusted_external",
+        }
+    }
+}
+
 /// Default CDP escape methods blocked fail-closed in Milestone 1 (DD-04).
 pub const DEFAULT_BLOCKED_CDP_METHODS: &[&str] = &[
     "Network.getAllCookies",
     "Storage.getCookies",
     "DOM.setFileInputFiles",
     "Browser.setDownloadBehavior",
+];
+
+/// Playwright-compatible CDP escape methods (DD-03): omits
+/// `Browser.setDownloadBehavior` so `chromium.connectOverCDP()` default-context
+/// bootstrap succeeds while keeping cookie and file-input escapes blocked.
+pub const PLAYWRIGHT_BLOCKED_CDP_METHODS: &[&str] = &[
+    "Network.getAllCookies",
+    "Storage.getCookies",
+    "DOM.setFileInputFiles",
 ];
 
 /// Errors returned when loading or validating a `browsesieve.yaml` policy.
@@ -138,6 +178,13 @@ pub enum ConfigError {
         /// Inclusive maximum allowed value.
         max: usize,
     },
+    /// Invalid `webhook` section configuration (e.g. `https://` without TLS sidecar,
+    /// missing URL when enabled, userinfo in URL, or invalid bearer env var name).
+    #[error("invalid webhook configuration: {reason}")]
+    InvalidWebhook {
+        /// Human-readable validation failure reason.
+        reason: &'static str,
+    },
 }
 
 /// Top-level validated `browsesieve.yaml` v1 policy document.
@@ -161,6 +208,9 @@ pub struct PolicyConfig {
     /// Covert DOM and Unicode hygiene settings (consumed by Milestone 2).
     #[serde(default)]
     pub dom_hygiene: DomHygieneConfig,
+    /// Optional external approval / scoring webhook configuration (BS-013, disabled by default).
+    #[serde(default)]
+    pub webhook: WebhookConfig,
 }
 
 impl Default for PolicyConfig {
@@ -172,6 +222,47 @@ impl Default for PolicyConfig {
             taint: TaintConfig::default(),
             cdp_gates: CdpGatesConfig::default(),
             dom_hygiene: DomHygieneConfig::default(),
+            webhook: WebhookConfig::default(),
+        }
+    }
+}
+
+/// Optional external HTTP/1.1 webhook hook for tainted write / sensitive-nav
+/// approval or external scoring (BS-013, DD-02).
+///
+/// Disabled by default (`enabled: false`). Remote HTTPS endpoints MUST be
+/// reached via a local `http://` TLS sidecar because the core binary carries
+/// zero TLS/ML crate dependencies.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct WebhookConfig {
+    /// Whether external webhook escalation is enabled. Defaults to `false`.
+    #[serde(default)]
+    pub enabled: bool,
+    /// Plain `http://` webhook endpoint URL (required when `enabled == true`).
+    /// `https://` URLs fail closed with an actionable TLS-sidecar error.
+    #[serde(default)]
+    pub url: Option<String>,
+    /// Per-call HTTP timeout in milliseconds (`50..=30000`, default `2000`).
+    #[serde(default = "default_webhook_timeout_ms")]
+    pub timeout_ms: u64,
+    /// Optional environment variable name supplying a Bearer token sent as
+    /// `Authorization: Bearer <value>`. The secret itself is never stored in YAML.
+    #[serde(default)]
+    pub bearer_token_env: Option<String>,
+    /// Maximum accepted webhook response body size in bytes (`256..=65536`, default `16384`).
+    #[serde(default = "default_webhook_max_response_bytes")]
+    pub max_response_bytes: usize,
+}
+
+impl Default for WebhookConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            url: None,
+            timeout_ms: default_webhook_timeout_ms(),
+            bearer_token_env: None,
+            max_response_bytes: default_webhook_max_response_bytes(),
         }
     }
 }
@@ -363,6 +454,21 @@ pub enum CdpMethodPolicyDecision {
 }
 
 impl PolicyConfig {
+    /// Returns the Playwright-compatible baseline policy profile (DD-03):
+    /// identical to [`PolicyConfig::default`] except `cdp_gates.block_methods`
+    /// contains the 3 non-bootstrap escape methods (`Network.getAllCookies`,
+    /// `Storage.getCookies`, `DOM.setFileInputFiles`), allowing Playwright's
+    /// `connectOverCDP()` bootstrap call (`Browser.setDownloadBehavior`).
+    #[must_use]
+    pub fn playwright_profile() -> Self {
+        let mut cfg = Self::default();
+        cfg.cdp_gates.block_methods = PLAYWRIGHT_BLOCKED_CDP_METHODS
+            .iter()
+            .map(|s| (*s).to_owned())
+            .collect();
+        cfg
+    }
+
     /// Parses and validates a UTF-8 `browsesieve.yaml` v1 document fail-closed.
     ///
     /// Rejects malformed YAML, unknown keys, `version != 1`, out-of-range
@@ -455,6 +561,8 @@ impl PolicyConfig {
                 });
             }
         }
+
+        validate_webhook_config(&self.webhook)?;
 
         Ok(())
     }
@@ -742,6 +850,240 @@ fn default_max_tainted_query_bytes() -> usize {
 
 fn default_min_hidden_prose_chars() -> usize {
     120
+}
+
+fn default_webhook_timeout_ms() -> u64 {
+    DEFAULT_WEBHOOK_TIMEOUT_MS
+}
+
+fn default_webhook_max_response_bytes() -> usize {
+    DEFAULT_WEBHOOK_RESPONSE_BYTES
+}
+
+/// Strictly validates a [`WebhookConfig`] section fail-closed.
+pub fn validate_webhook_config(cfg: &WebhookConfig) -> Result<(), ConfigError> {
+    if !(MIN_WEBHOOK_TIMEOUT_MS..=MAX_WEBHOOK_TIMEOUT_MS).contains(&cfg.timeout_ms) {
+        return Err(ConfigError::InvalidBound {
+            field: "webhook.timeout_ms",
+            value: usize::try_from(cfg.timeout_ms).unwrap_or(usize::MAX),
+            min: usize::try_from(MIN_WEBHOOK_TIMEOUT_MS).unwrap_or(50),
+            max: usize::try_from(MAX_WEBHOOK_TIMEOUT_MS).unwrap_or(30_000),
+        });
+    }
+    if !(MIN_WEBHOOK_RESPONSE_BYTES..=MAX_WEBHOOK_RESPONSE_BYTES).contains(&cfg.max_response_bytes)
+    {
+        return Err(ConfigError::InvalidBound {
+            field: "webhook.max_response_bytes",
+            value: cfg.max_response_bytes,
+            min: MIN_WEBHOOK_RESPONSE_BYTES,
+            max: MAX_WEBHOOK_RESPONSE_BYTES,
+        });
+    }
+    if let Some(ref env_name) = cfg.bearer_token_env {
+        if !is_valid_env_var_name(env_name) {
+            return Err(ConfigError::InvalidWebhook {
+                reason: "webhook.bearer_token_env must be a valid POSIX env var name ([A-Za-z_][A-Za-z0-9_]*)",
+            });
+        }
+    }
+    match &cfg.url {
+        None => {
+            if cfg.enabled {
+                return Err(ConfigError::InvalidWebhook {
+                    reason: "webhook.url is required when webhook.enabled is true",
+                });
+            }
+        }
+        Some(raw) => {
+            let _ = parse_webhook_url(raw)?;
+        }
+    }
+    Ok(())
+}
+
+/// Strictly parsed plain `http://` webhook URL validated by [`parse_webhook_url`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ParsedWebhookUrl {
+    pub(crate) host: String,
+    pub(crate) is_ipv6: bool,
+    pub(crate) port: u16,
+    pub(crate) explicit_port: bool,
+    pub(crate) path_and_query: String,
+}
+
+impl ParsedWebhookUrl {
+    pub(crate) fn host_header_value(&self) -> String {
+        let host_part = if self.is_ipv6 {
+            format!("[{}]", self.host)
+        } else {
+            self.host.clone()
+        };
+        if self.explicit_port || self.port != 80 {
+            format!("{host_part}:{}", self.port)
+        } else {
+            host_part
+        }
+    }
+}
+
+/// Parses and validates a webhook URL fail-closed:
+/// - Rejects `https://` with an actionable TLS-sidecar message (DD-02).
+/// - Rejects non-`http://` schemes, userinfo (`@`), backslashes, whitespace/
+///   control characters, fragments, non-canonical numeric IPv4, and port 0.
+pub(crate) fn parse_webhook_url(raw: &str) -> Result<ParsedWebhookUrl, ConfigError> {
+    if raw.is_empty() || raw.bytes().any(|b| b <= 0x20 || b == 0x7F) {
+        return Err(ConfigError::InvalidWebhook {
+            reason: "webhook.url must be non-empty without whitespace or control characters",
+        });
+    }
+    if raw.contains('#') {
+        return Err(ConfigError::InvalidWebhook {
+            reason: "webhook.url must not contain a URL fragment",
+        });
+    }
+    let before_query = raw.split('?').next().unwrap_or(raw);
+    if before_query.contains('\\') {
+        return Err(ConfigError::InvalidWebhook {
+            reason: "webhook.url must not contain backslashes",
+        });
+    }
+
+    let Some((scheme_raw, after_colon)) = raw.split_once("://") else {
+        return Err(ConfigError::InvalidWebhook {
+            reason: "webhook.url must be an absolute http:// URL",
+        });
+    };
+    let scheme = scheme_raw.to_ascii_lowercase();
+    if scheme == "https" {
+        return Err(ConfigError::InvalidWebhook {
+            reason: "https:// webhook URLs are not supported directly (zero TLS crates in core); point webhook.url at a local http:// TLS sidecar (e.g. http://127.0.0.1:9443/hook)",
+        });
+    }
+    if scheme != "http" {
+        return Err(ConfigError::InvalidWebhook {
+            reason: "only http:// webhook URLs are supported (use a local http:// TLS sidecar for remote HTTPS endpoints)",
+        });
+    }
+
+    let auth_end = after_colon.find(['/', '?']).unwrap_or(after_colon.len());
+    let authority = &after_colon[..auth_end];
+    let remainder = &after_colon[auth_end..];
+    if authority.is_empty() {
+        return Err(ConfigError::InvalidWebhook {
+            reason: "webhook.url is missing host authority",
+        });
+    }
+    if authority.contains('@') {
+        return Err(ConfigError::InvalidWebhook {
+            reason: "webhook.url must not contain userinfo (@)",
+        });
+    }
+
+    let (host, explicit_port, is_ipv6) = if let Some(rest) = authority.strip_prefix('[') {
+        let Some((ip_part, after)) = rest.split_once(']') else {
+            return Err(ConfigError::InvalidWebhook {
+                reason: "webhook.url has unclosed IPv6 bracket",
+            });
+        };
+        if ip_part.contains('%') {
+            return Err(ConfigError::InvalidWebhook {
+                reason: "webhook.url must not contain IPv6 zone ID",
+            });
+        }
+        let parsed_v6: Ipv6Addr = ip_part.parse().map_err(|_| ConfigError::InvalidWebhook {
+            reason: "webhook.url contains invalid IPv6 literal",
+        })?;
+        let port = if after.is_empty() {
+            None
+        } else if let Some(port_str) = after.strip_prefix(':') {
+            Some(parse_port(port_str).ok_or(ConfigError::InvalidWebhook {
+                reason: "webhook.url port must be 1..=65535",
+            })?)
+        } else {
+            return Err(ConfigError::InvalidWebhook {
+                reason: "webhook.url has unexpected suffix after IPv6 bracket",
+            });
+        };
+        (parsed_v6.to_string(), port, true)
+    } else {
+        if authority.contains(['[', ']']) {
+            return Err(ConfigError::InvalidWebhook {
+                reason: "webhook.url contains invalid IPv6 bracket syntax",
+            });
+        }
+        let (raw_host, port) = if let Some((h, p)) = authority.rsplit_once(':') {
+            if h.is_empty() || h.contains(':') {
+                return Err(ConfigError::InvalidWebhook {
+                    reason: "webhook.url contains malformed host:port",
+                });
+            }
+            let parsed_port = parse_port(p).ok_or(ConfigError::InvalidWebhook {
+                reason: "webhook.url port must be 1..=65535",
+            })?;
+            (h, Some(parsed_port))
+        } else {
+            (authority, None)
+        };
+        if raw_host.is_empty() || raw_host.contains('%') {
+            return Err(ConfigError::InvalidWebhook {
+                reason: "webhook.url contains invalid host",
+            });
+        }
+        if is_non_canonical_numeric_ipv4(raw_host) {
+            return Err(ConfigError::InvalidWebhook {
+                reason: "webhook.url must not use non-canonical numeric IPv4 encoding",
+            });
+        }
+        let norm = if let Ok(v4) = raw_host.parse::<Ipv4Addr>() {
+            v4.to_string()
+        } else {
+            let n = normalize_host(raw_host);
+            if n.is_empty()
+                || n.len() > 253
+                || n.split('.').any(|label| {
+                    label.is_empty()
+                        || label.len() > 63
+                        || label.starts_with('-')
+                        || label.ends_with('-')
+                        || !label
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+                })
+            {
+                return Err(ConfigError::InvalidWebhook {
+                    reason: "webhook.url contains invalid hostname",
+                });
+            }
+            n
+        };
+        (norm, port, false)
+    };
+
+    let port = explicit_port.unwrap_or(80);
+    let path_and_query = if remainder.is_empty() {
+        "/".to_owned()
+    } else if remainder.starts_with('?') {
+        format!("/{remainder}")
+    } else {
+        remainder.to_owned()
+    };
+
+    Ok(ParsedWebhookUrl {
+        host,
+        is_ipv6,
+        port,
+        explicit_port: explicit_port.is_some(),
+        path_and_query,
+    })
+}
+
+fn is_valid_env_var_name(name: &str) -> bool {
+    let mut bytes = name.bytes();
+    let Some(first) = bytes.next() else {
+        return false;
+    };
+    (first.is_ascii_alphabetic() || first == b'_')
+        && bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_')
 }
 
 fn default_block_methods() -> Vec<String> {
@@ -1768,6 +2110,131 @@ taint:
                 "version: 1\norigins:\n  trusted_public: [\"user@evil.com\"]\n"
             ),
             Err(ConfigError::InvalidOriginPattern { .. })
+        ));
+    }
+
+    // Regression caught: PolicyConfig.webhook defaults to disabled, accepts valid
+    // http:// config, rejects https:// with actionable TLS-sidecar message, rejects
+    // missing URL when enabled, unknown fields, userinfo, bad env var names, and
+    // out-of-range timeout_ms / max_response_bytes bounds.
+    #[test]
+    fn webhook_config_validates_defaults_bounds_https_rejection_and_playwright_profile() {
+        let def = PolicyConfig::default();
+        assert!(!def.webhook.enabled);
+        assert!(def.webhook.url.is_none());
+        assert_eq!(def.webhook.timeout_ms, DEFAULT_WEBHOOK_TIMEOUT_MS);
+        assert_eq!(
+            def.webhook.max_response_bytes,
+            DEFAULT_WEBHOOK_RESPONSE_BYTES
+        );
+        assert!(def.webhook.bearer_token_env.is_none());
+
+        // Playwright profile preserves 3 non-bootstrap escape methods while keeping default() at 4.
+        let pw = PolicyConfig::playwright_profile();
+        assert!(pw.validate().is_ok());
+        assert_eq!(pw.cdp_gates.block_methods.len(), 3);
+        assert_eq!(
+            pw.evaluate_cdp_method("Browser.setDownloadBehavior"),
+            CdpMethodPolicyDecision::Allow
+        );
+        assert_eq!(
+            pw.evaluate_cdp_method("Network.getAllCookies"),
+            CdpMethodPolicyDecision::Deny("cdp_method_blocked")
+        );
+
+        let valid_yaml = r#"
+version: 1
+webhook:
+  enabled: true
+  url: "http://127.0.0.1:9443/v1/evaluate"
+  timeout_ms: 1500
+  bearer_token_env: "BROWSESIEVE_HOOK_TOKEN"
+  max_response_bytes: 8192
+"#;
+        let cfg = PolicyConfig::from_yaml_str(valid_yaml).expect("valid webhook YAML");
+        assert!(cfg.webhook.enabled);
+        assert_eq!(
+            cfg.webhook.url.as_deref(),
+            Some("http://127.0.0.1:9443/v1/evaluate")
+        );
+        assert_eq!(cfg.webhook.timeout_ms, 1500);
+        assert_eq!(
+            cfg.webhook.bearer_token_env.as_deref(),
+            Some("BROWSESIEVE_HOOK_TOKEN")
+        );
+        assert_eq!(cfg.webhook.max_response_bytes, 8192);
+
+        // https:// must fail closed with an actionable TLS-sidecar message.
+        let https_yaml =
+            "version: 1\nwebhook:\n  enabled: true\n  url: \"https://defender.example.com/hook\"\n";
+        let err = PolicyConfig::from_yaml_str(https_yaml).expect_err("https:// must fail closed");
+        let msg = err.to_string();
+        assert!(
+            msg.contains("sidecar") && msg.contains("http://"),
+            "error must include actionable TLS sidecar guidance, got: {msg}"
+        );
+
+        // Missing url when enabled fails closed.
+        assert!(matches!(
+            PolicyConfig::from_yaml_str("version: 1\nwebhook:\n  enabled: true\n"),
+            Err(ConfigError::InvalidWebhook { .. })
+        ));
+
+        // Userinfo, non-canonical IPv4, fragment, unknown field, bad env var name fail closed.
+        for bad_url in [
+            "http://user:pass@127.0.0.1:9443/hook",
+            "http://2130706433:9443/hook",
+            "http://127.0.0.1:9443/hook#frag",
+            "ftp://127.0.0.1:9443/hook",
+            "http://127.0.0.1:0/hook",
+        ] {
+            let y = format!("version: 1\nwebhook:\n  enabled: true\n  url: \"{bad_url}\"\n");
+            assert!(
+                matches!(
+                    PolicyConfig::from_yaml_str(&y),
+                    Err(ConfigError::InvalidWebhook { .. })
+                ),
+                "expected InvalidWebhook for {bad_url}"
+            );
+        }
+
+        assert!(matches!(
+            PolicyConfig::from_yaml_str(
+                "version: 1\nwebhook:\n  enabled: false\n  unknown_key: 1\n"
+            ),
+            Err(ConfigError::Yaml(_))
+        ));
+        assert!(matches!(
+            PolicyConfig::from_yaml_str("version: 1\nwebhook:\n  bearer_token_env: \"BAD-NAME\"\n"),
+            Err(ConfigError::InvalidWebhook { .. })
+        ));
+        assert!(matches!(
+            PolicyConfig::from_yaml_str("version: 1\nwebhook:\n  timeout_ms: 49\n"),
+            Err(ConfigError::InvalidBound {
+                field: "webhook.timeout_ms",
+                ..
+            })
+        ));
+        assert!(matches!(
+            PolicyConfig::from_yaml_str("version: 1\nwebhook:\n  timeout_ms: 30001\n"),
+            Err(ConfigError::InvalidBound {
+                field: "webhook.timeout_ms",
+                ..
+            })
+        ));
+        assert!(matches!(
+            PolicyConfig::from_yaml_str("version: 1\nwebhook:\n  max_response_bytes: 255\n"),
+            Err(ConfigError::InvalidBound {
+                field: "webhook.max_response_bytes",
+                ..
+            })
+        ));
+        assert!(matches!(
+            PolicyConfig::from_yaml_str("version: 1\nwebhook:\n  max_response_bytes: 65537\n"),
+            Err(ConfigError::InvalidBound {
+                field: "webhook.max_response_bytes",
+                ..
+            })
         ));
     }
 
