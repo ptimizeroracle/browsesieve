@@ -20,6 +20,7 @@
 //!    - `EgressProxy` (`--proxy-server` + `--proxy-bypass-list=<-loopback>`)
 //!      blocks `302` redirects to disallowed origins and loopback SSRF to
 //!      un-allowlisted ports with zero upstream hits (INV-04, INV-05).
+#![cfg(feature = "live-chromium-e2e")]
 
 use std::net::SocketAddr;
 use std::process::Command;

@@ -58,6 +58,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
+      - uses: dtolnay/rust-toolchain@1.85.0
       - name: Download compiled release binary
         uses: actions/download-artifact@v4
         with:
@@ -70,6 +71,10 @@ jobs:
           mkdir -p /tmp/browsesieve-pw
           npm --prefix /tmp/browsesieve-pw install --no-save playwright@1.50.1
           /tmp/browsesieve-pw/node_modules/.bin/playwright install --with-deps chromium
+      - name: Run live-Chromium Rust E2E tier (feature live-chromium-e2e)
+        env:
+          NODE_PATH: /tmp/browsesieve-pw/node_modules
+        run: cargo test --locked --features live-chromium-e2e --test chromium_playwright_e2e --test m2_firewall_integration
       - name: Run Milestone 3 Chromium E2E, 5-SPA, CLI & static verification suite
         env:
           NODE_PATH: /tmp/browsesieve-pw/node_modules
@@ -95,7 +100,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@1.85.0
+      - uses: dtolnay/rust-toolchain@stable
       - name: Install pinned Kani 0.68.0
         run: |
           cargo install --locked kani-verifier --version 0.68.0

@@ -1548,4 +1548,250 @@ setInterval(() => {}, 60000);
       );
     }
   });
+
+  // Regression caught (INV-M4-03..05, INV-M4-07..10): hosted CI must run from ONE
+  // workflow file, keep the default `cargo test` tier free of Node/Chromium, run the
+  // live tier under `--features live-chromium-e2e` with NODE_PATH in `chromium-e2e`,
+  // install Kani 0.68.0 on `stable` while product jobs stay on 1.85.0, and never hide
+  // a Rust test behind an ignore attribute. All CI checks are job/step-scoped.
+  test('static_verify_m4_single_workflow_tiers_toolchains_and_zero_ignore', () => {
+    const FEATURE = 'live-chromium-e2e';
+    const FEATURE_CFG = `#[cfg(feature = "${FEATURE}")]`;
+    const LIVE_CMD =
+      `cargo test --locked --features ${FEATURE} ` +
+      '--test chromium_playwright_e2e --test m2_firewall_integration';
+    const PW_NODE_PATH = 'NODE_PATH: /tmp/browsesieve-pw/node_modules';
+    const KNOWN_JOBS = [
+      'chromium-e2e',
+      'distroless-docker',
+      'kani-formal-verification',
+      'rust-lint-unit-and-release',
+    ];
+    const HARNESSES = [
+      'prove_context_non_interference',
+      'prove_fail_closed_capacity_overflow',
+      'prove_bounded_trace_equivalence',
+      'prove_inductive_rep_invariant_and_t0_recurrence',
+    ];
+
+    // INV-M4-10: exactly one workflow owns Kani.
+    const workflowsDir = path.join(REPO_ROOT, '.github', 'workflows');
+    const workflowFiles = fs.readdirSync(workflowsDir).sort();
+    assert.ok(workflowFiles.includes('ci.yml'), '.github/workflows/ci.yml must exist');
+    assert.ok(
+      !fs.existsSync(path.join(workflowsDir, 'kani.yml')),
+      '.github/workflows/kani.yml must not exist (single unified CI workflow)'
+    );
+    for (const name of workflowFiles) {
+      if (name === 'ci.yml') continue;
+      const text = fs.readFileSync(path.join(workflowsDir, name), 'utf8');
+      assert.ok(
+        !text.includes('kani-verifier'),
+        `.github/workflows/${name} must not install Kani; ci.yml owns it`
+      );
+    }
+
+    // Slice ci.yml into job blocks by the 2-space job keys under `jobs:`.
+    const ci = fs.readFileSync(path.join(workflowsDir, 'ci.yml'), 'utf8');
+    const lines = ci.split('\n');
+    const jobsIdx = lines.indexOf('jobs:');
+    assert.ok(jobsIdx >= 0, 'ci.yml must declare a top-level `jobs:` key');
+    const jobs = new Map();
+    let currentJob = null;
+    for (let i = jobsIdx + 1; i < lines.length; i += 1) {
+      const line = lines[i];
+      if (/^\S/.test(line)) {
+        assert.ok(line.startsWith('#'), `ci.yml has an unexpected top-level key after jobs: '${line}'`);
+        continue;
+      }
+      if (/^ {2}\S/.test(line) && !/^ {2}#/.test(line)) {
+        const m = /^ {2}([A-Za-z0-9_-]+):\s*$/.exec(line);
+        assert.ok(m, `ci.yml line ${i + 1} is not a job key: '${line}'`);
+        assert.ok(!jobs.has(m[1]), `ci.yml declares job '${m[1]}' twice`);
+        currentJob = m[1];
+        jobs.set(currentJob, []);
+        continue;
+      }
+      if (currentJob === null) {
+        assert.ok(line.trim() === '' || line.trim().startsWith('#'), `ci.yml content before first job: '${line}'`);
+        continue;
+      }
+      jobs.get(currentJob).push(line);
+    }
+    assert.deepEqual(
+      [...jobs.keys()].sort(),
+      KNOWN_JOBS,
+      'ci.yml must contain exactly the 4 known jobs'
+    );
+    const jobText = (name) => jobs.get(name).join('\n');
+
+    // Slice a job block into steps by the 6-space `- ` prefix under `    steps:`.
+    const stepsOf = (name) => {
+      const block = jobs.get(name);
+      const start = block.indexOf('    steps:');
+      assert.ok(start >= 0, `ci.yml job '${name}' must declare steps`);
+      const steps = [];
+      for (const line of block.slice(start + 1)) {
+        if (line.startsWith('      - ')) {
+          steps.push([line]);
+        } else if (line.trim() === '' || line.startsWith('        ')) {
+          if (steps.length > 0) steps[steps.length - 1].push(line);
+        } else {
+          assert.fail(`ci.yml job '${name}' has an unexpected line inside steps: '${line}'`);
+        }
+      }
+      assert.ok(steps.length > 0, `ci.yml job '${name}' must have at least one step`);
+      return steps.map((s) => s.join('\n'));
+    };
+    const toolchainsOf = (name) =>
+      stepsOf(name)
+        .map((s) => /^ {6}- uses: dtolnay\/rust-toolchain@(\S+)\s*$/m.exec(s))
+        .filter(Boolean)
+        .map((m) => m[1]);
+
+    // INV-M4-07: stable only for the Kani installer; 1.85.0 on product jobs.
+    assert.equal(
+      (ci.match(/rust-toolchain/g) || []).length,
+      3,
+      'ci.yml must reference exactly 3 rust-toolchain steps'
+    );
+    assert.equal(
+      (ci.match(/dtolnay\/rust-toolchain@stable/g) || []).length,
+      1,
+      'ci.yml must use dtolnay/rust-toolchain@stable exactly once'
+    );
+    assert.equal(
+      (ci.match(/dtolnay\/rust-toolchain@1\.85\.0/g) || []).length,
+      2,
+      'ci.yml must use dtolnay/rust-toolchain@1.85.0 exactly twice'
+    );
+    assert.deepEqual(toolchainsOf('kani-formal-verification'), ['stable'], 'toolchain pins of job kani-formal-verification');
+    assert.deepEqual(toolchainsOf('rust-lint-unit-and-release'), ['1.85.0'], 'toolchain pins of job rust-lint-unit-and-release');
+    assert.deepEqual(toolchainsOf('chromium-e2e'), ['1.85.0'], 'toolchain pins of job chromium-e2e');
+    assert.deepEqual(toolchainsOf('distroless-docker'), [], 'toolchain pins of job distroless-docker');
+    for (const pattern of [/rustup\s+(default|override|toolchain)/, /cargo\s+\+\S/, /RUSTUP_TOOLCHAIN/]) {
+      assert.ok(!pattern.test(ci), `ci.yml must not select a toolchain via ${pattern}`);
+    }
+
+    // INV-M4-09 / INV-M4-01: live tier only in chromium-e2e, with NODE_PATH on the step.
+    for (const name of KNOWN_JOBS) {
+      if (name === 'chromium-e2e') continue;
+      assert.ok(!jobText(name).includes(FEATURE), `feature '${FEATURE}' must not appear in job '${name}'`);
+    }
+    assert.ok(
+      stepsOf('rust-lint-unit-and-release').some((s) => /^ {8}run: cargo test --locked --lib --tests\s*$/m.test(s)),
+      'rust-lint-unit-and-release must keep the default tier `cargo test --locked --lib --tests`'
+    );
+    const e2eJob = jobText('chromium-e2e');
+    assert.ok(
+      /^ {4}needs:\n {6}- rust-lint-unit-and-release\s*$/m.test(e2eJob),
+      'chromium-e2e must keep `needs: rust-lint-unit-and-release`'
+    );
+    const e2eSteps = stepsOf('chromium-e2e');
+    const liveIdx = e2eSteps.findIndex((s) => s.split('\n').some((l) => l.trim() === `run: ${LIVE_CMD}`));
+    assert.ok(liveIdx >= 0, `chromium-e2e must run exactly '${LIVE_CMD}'`);
+    assert.equal(
+      e2eSteps.filter((s) => s.includes(LIVE_CMD)).length,
+      1,
+      'chromium-e2e must run the live tier exactly once'
+    );
+    assert.ok(
+      /^ {8}env:\n {10}NODE_PATH: \/tmp\/browsesieve-pw\/node_modules\s*$/m.test(e2eSteps[liveIdx]),
+      `the live-tier cargo step must set step-level env ${PW_NODE_PATH}`
+    );
+    const toolchainIdx = e2eSteps.findIndex((s) => s.includes('dtolnay/rust-toolchain@1.85.0'));
+    assert.ok(toolchainIdx >= 0 && toolchainIdx < liveIdx, 'chromium-e2e must install Rust 1.85.0 before the live tier');
+    const nodeIdx = e2eSteps.findIndex((s) =>
+      s.split('\n').some((l) => l.trim() === 'run: node --test tests/m3_e2e_redteam.test.mjs')
+    );
+    assert.ok(nodeIdx >= 0, 'chromium-e2e must keep the node --test step');
+    assert.ok(e2eSteps[nodeIdx].includes(PW_NODE_PATH), 'the node --test step must keep NODE_PATH');
+
+    // INV-M4-08: Kani gate not weakened (job-scoped).
+    const kaniJob = jobText('kani-formal-verification');
+    assert.ok(
+      kaniJob.includes('cargo install --locked kani-verifier --version 0.68.0'),
+      'Kani job must install the locked, pinned kani-verifier 0.68.0'
+    );
+    assert.ok(kaniJob.includes('cargo kani setup'), 'Kani job must run cargo kani setup');
+    assert.ok(kaniJob.includes('python3 scripts/kani_gate.py'), 'Kani job must run scripts/kani_gate.py');
+    for (const harness of HARNESSES) {
+      assert.ok(kaniJob.includes(`--harness ${harness}`), `Kani job must verify ${harness}`);
+    }
+    const cargoToml = fs.readFileSync(path.join(REPO_ROOT, 'Cargo.toml'), 'utf8');
+    assert.ok(
+      /^\[package\.metadata\.kani\.flags\]\ndefault-unwind = "1"$/m.test(cargoToml),
+      'Cargo.toml must keep [package.metadata.kani.flags] default-unwind = "1"'
+    );
+    assert.ok(
+      /^\[features\]\n(?:[^[\n].*\n)*live-chromium-e2e = \[\]$/m.test(cargoToml),
+      `Cargo.toml must declare [features] ${FEATURE} = []`
+    );
+
+    // Recursive `.rs` scan of src/ and tests/.
+    const rsFiles = new Map();
+    const walk = (dir) => {
+      for (const entry of fs.readdirSync(dir, { withFileTypes: true })) {
+        const abs = path.join(dir, entry.name);
+        if (entry.isDirectory()) walk(abs);
+        else if (entry.isFile() && entry.name.endsWith('.rs')) {
+          rsFiles.set(path.relative(REPO_ROOT, abs).split(path.sep).join('/'), fs.readFileSync(abs, 'utf8'));
+        }
+      }
+    };
+    walk(path.join(REPO_ROOT, 'src'));
+    walk(path.join(REPO_ROOT, 'tests'));
+    for (const known of [
+      'src/taint_engine.rs',
+      'src/main.rs',
+      'tests/m2_firewall_integration.rs',
+      'tests/chromium_playwright_e2e.rs',
+    ]) {
+      assert.ok(rsFiles.has(known), `Rust scan must visit ${known}`);
+    }
+
+    // INV-M4-05: zero ignore attributes, direct or via cfg_attr; needle built at runtime.
+    const ignoreWord = ['ig', 'nore'].join('');
+    const directIgnore = new RegExp(`#\\s*!?\\s*\\[\\s*${ignoreWord}\\b`);
+    const cfgAttrIgnore = new RegExp(`cfg_attr\\s*\\([^\\]]*\\b${ignoreWord}\\b`);
+    for (const [rel, text] of rsFiles) {
+      assert.ok(!directIgnore.test(text), `${rel} must not contain an ${ignoreWord} attribute`);
+      assert.ok(!cfgAttrIgnore.test(text), `${rel} must not contain a cfg_attr ${ignoreWord} attribute`);
+    }
+
+    // INV-M4-04: product code is identical in both tiers.
+    for (const [rel, text] of rsFiles) {
+      if (rel.startsWith('src/')) {
+        assert.ok(!text.includes('cfg(feature'), `${rel} must not contain cfg(feature ...)`);
+      }
+    }
+
+    // INV-M4-03: exactly three tests are gated, in exactly two places.
+    for (const [rel, text] of rsFiles) {
+      if (rel === 'tests/m2_firewall_integration.rs' || rel === 'tests/chromium_playwright_e2e.rs') continue;
+      assert.ok(!text.includes(FEATURE), `${rel} must not reference feature '${FEATURE}'`);
+    }
+    const chromium = rsFiles.get('tests/chromium_playwright_e2e.rs');
+    const chromiumLines = chromium.split('\n');
+    const crateGateIdx = chromiumLines.indexOf(`#![cfg(feature = "${FEATURE}")]`);
+    const firstUseIdx = chromiumLines.findIndex((l) => l.startsWith('use '));
+    assert.ok(crateGateIdx >= 0, 'chromium_playwright_e2e.rs must carry the crate-level feature gate');
+    assert.ok(crateGateIdx < firstUseIdx, 'the crate-level feature gate must precede the first `use`');
+    assert.ok(chromiumLines.includes('#![forbid(unsafe_code)]'), 'chromium target must keep forbid(unsafe_code)');
+    assert.equal(chromium.split('cfg(feature').length - 1, 1, 'chromium target holds exactly one feature cfg');
+    assert.ok((chromium.match(/#\[tokio::test\]/g) || []).length >= 2, 'chromium target must keep >= 2 tests');
+
+    const m2 = rsFiles.get('tests/m2_firewall_integration.rs');
+    const m2Lines = m2.split('\n');
+    assert.equal(m2.split('cfg(feature').length - 1, 1, 'm2 must hold exactly one feature cfg attribute');
+    const gateIdx = m2Lines.indexOf(FEATURE_CFG);
+    assert.ok(gateIdx >= 0, `m2 must contain the exact attribute ${FEATURE_CFG}`);
+    assert.equal(m2Lines[gateIdx + 1], '#[tokio::test]', 'm2 feature gate must sit directly above #[tokio::test]');
+    assert.equal(
+      m2Lines[gateIdx + 2],
+      'async fn m2_live_chromium_playwright_e2e_dual_chokepoint_taint_canary_and_dom_hygiene() {',
+      'm2 feature gate must apply only to the live Chromium test'
+    );
+    assert.ok((m2.match(/#\[tokio::test\]/g) || []).length >= 25, 'm2 must keep >= 25 tests');
+  });
 });

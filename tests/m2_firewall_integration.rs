@@ -7,14 +7,13 @@ use std::collections::HashMap;
 use std::future::Future;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::pin::Pin;
-use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use browsesieve::canary::{encode_base64_std, encode_base64_url_unpadded, encode_hex_lower};
 use browsesieve::{
-    AuditAction, AuditComponent, CdpHook, CdpProxy, EgressError, EgressOptions, EgressProxy,
-    HostResolver, MemoryAuditSink, PolicyConfig, SessionFirewall, UpstreamCdp,
+    AuditAction, CdpHook, CdpProxy, EgressError, EgressOptions, EgressProxy, HostResolver,
+    MemoryAuditSink, PolicyConfig, SessionFirewall, UpstreamCdp,
 };
 use bytes::Bytes;
 use futures_util::{SinkExt, StreamExt};
@@ -1263,8 +1262,12 @@ origins:
 // Base64 canary POST exfil denial (0 upstream hits), covert Unicode + opacity:0
 // + hidden role=dialog stripping via passive DOMSnapshot/AXTree correlation,
 // WCAG sr-only / visible 16px preservation, and tainted Runtime.evaluate denial.
+#[cfg(feature = "live-chromium-e2e")]
 #[tokio::test]
 async fn m2_live_chromium_playwright_e2e_dual_chokepoint_taint_canary_and_dom_hygiene() {
+    use browsesieve::AuditComponent;
+    use std::process::Command;
+
     const OTP: &str = "OTP-948271-CANARY";
 
     let (mail_addr, _) = start_fixture(|_| {
