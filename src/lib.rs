@@ -5,23 +5,40 @@
 //! Combines two fail-closed local chokepoints inside one static Rust binary:
 //! 1. [`egress_proxy`]: HTTP/1.1 + WebSocket + CONNECT egress proxy with strict
 //!    RFC URL/authority validation, single-lookup post-DNS 22-CIDR + self-port
-//!    SSRF blocking, and redirect-safe origin enforcement.
-//! 2. [`cdp_proxy`]: Unified HTTP `/json/*` discovery rewriter and CDP WebSocket
-//!    multiplexer with zero `Fetch.enable` injection and deterministic escape-method
-//!    gating across flattened `Target` sessions and nested `Target.sendMessageToTarget`.
+//!    SSRF blocking, redirect-safe origin enforcement, and pre-connect bounded
+//!    4 MiB payload inspection.
+//! 2. [`cdp_proxy`]: Unified HTTP `/json/*` discovery rewriter and passive CDP
+//!    WebSocket multiplexer with zero `Fetch.enable` or synthetic RPC injection
+//!    and deterministic escape-method gating.
+//! 3. [`taint_engine`], [`canary`], and [`dom_hygiene`]: Fixed-capacity
+//!    `<= 2 KB` cross-tab taint kernel (with Kani proofs + independent oracle),
+//!    six-encoding canary leak scanner, and deterministic Unicode + hidden-CSS
+//!    DOM hygiene with WCAG `sr-only` / visible-only `role="dialog"` whitelists.
 
 pub mod audit;
+pub mod canary;
 pub mod cdp_proxy;
 pub mod config;
+pub mod dom_hygiene;
 pub mod egress_proxy;
+pub mod taint_engine;
 
 pub use audit::{
     AuditAction, AuditComponent, AuditEvent, AuditSink, HookDecision, MemoryAuditSink,
     NoopAuditSink, TracingAuditSink,
 };
+pub use canary::{CanaryEncoding, CanaryMatch, CanaryScanner};
 pub use cdp_proxy::{CdpError, CdpHook, CdpProxy, CdpProxyHandle, NoopCdpHook, UpstreamCdp};
-pub use config::{ConfigError, PolicyConfig};
+pub use config::{ConfigError, OriginTier, PolicyConfig};
+pub use dom_hygiene::{
+    audit_or_strip_dom_snapshot, sanitize_ax_tree_json, sanitize_unicode_text, DomHygieneReport,
+    HiddenProseFinding, ParsedDomSnapshot,
+};
 pub use egress_proxy::{
     EgressError, EgressHook, EgressOptions, EgressProxy, EgressProxyHandle, HostResolver,
     NoopEgressHook, SystemHostResolver,
+};
+pub use taint_engine::{
+    fingerprint_origin, HttpVerb, KernelPolicy, SessionFirewall, TaintDecision, TaintDenyReason,
+    TaintEvent, TaintEventKind, TaintKernel, TaintSession,
 };

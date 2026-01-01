@@ -13,8 +13,8 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use browsesieve::{
-    CdpProxy, EgressOptions, EgressProxy, NoopCdpHook, NoopEgressHook, PolicyConfig,
-    SystemHostResolver, TracingAuditSink, UpstreamCdp,
+    CdpProxy, EgressOptions, EgressProxy, PolicyConfig, SessionFirewall, SystemHostResolver,
+    TracingAuditSink, UpstreamCdp,
 };
 use clap::Parser;
 use tracing_subscriber::EnvFilter;
@@ -84,12 +84,13 @@ async fn run(cli: Cli) -> Result<(), String> {
 
     let config = Arc::new(config);
     let audit = Arc::new(TracingAuditSink);
+    let firewall = Arc::new(SessionFirewall::new(Arc::clone(&config), audit.clone()));
 
     let cdp_handle = CdpProxy::start(
         cli.cdp_listen,
         upstream.clone(),
         Arc::clone(&config),
-        Arc::new(NoopCdpHook),
+        Arc::clone(&firewall) as Arc<dyn browsesieve::CdpHook>,
         audit.clone(),
     )
     .await
@@ -98,7 +99,7 @@ async fn run(cli: Cli) -> Result<(), String> {
     let egress_opts = EgressOptions {
         resolver: Arc::new(SystemHostResolver),
         self_ports: vec![cdp_handle.local_addr().port()],
-        hook: Arc::new(NoopEgressHook),
+        hook: firewall,
         audit,
     };
 

@@ -28,6 +28,30 @@ pub const MAX_TAINTED_QUERY_BYTES_LIMIT: usize = 65_536;
 /// Upper bound for `dom_hygiene.min_hidden_prose_chars`.
 pub const MAX_HIDDEN_PROSE_CHARS_LIMIT: usize = 100_000;
 
+/// Minimum byte length required for each configured `taint.seed_canaries` entry.
+pub const MIN_SEED_CANARY_BYTES: usize = 8;
+
+/// Maximum byte length permitted for each configured `taint.seed_canaries` entry.
+pub const MAX_SEED_CANARY_BYTES: usize = 256;
+
+/// Maximum number of configured `taint.seed_canaries` entries (matches fixed scanner capacity).
+pub const MAX_SEED_CANARIES: usize = 16;
+
+/// Security trust tier assigned to a browser origin (BS-008).
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(not(kani), derive(Debug))]
+#[repr(u8)]
+pub enum OriginTier {
+    /// Authenticated high-value application (Gmail, GitHub, Jira, IdPs).
+    TrustedSensitive = 0,
+    /// Loopback, RFC 1918, metadata, or `file://` local/internal targets.
+    LocalInternal = 1,
+    /// Explicitly trusted public site or static/CDN asset host.
+    TrustedPublic = 2,
+    /// Unclassified external origin (reading activates session taint).
+    UntrustedExternal = 3,
+}
+
 /// Default CDP escape methods blocked fail-closed in Milestone 1 (DD-04).
 pub const DEFAULT_BLOCKED_CDP_METHODS: &[&str] = &[
     "Network.getAllCookies",
@@ -87,6 +111,20 @@ pub enum ConfigError {
     InvalidCdpMethod {
         /// Offending method string.
         method: String,
+    },
+    /// Malformed entry in `origins.ugc_paths`.
+    #[error("invalid ugc_paths pattern '{entry}': {reason}")]
+    InvalidUgcPath {
+        /// Offending pattern string.
+        entry: String,
+        /// Human-readable validation failure reason.
+        reason: &'static str,
+    },
+    /// Malformed or too-short entry in `taint.seed_canaries` (secret value is never logged).
+    #[error("invalid taint.seed_canaries entry: {reason}")]
+    InvalidSeedCanary {
+        /// Human-readable validation failure reason.
+        reason: &'static str,
     },
     /// Numeric configuration bound is outside its valid range.
     #[error("policy field '{field}' value {value} out of bounds ({min}..={max})")]
@@ -172,6 +210,13 @@ pub struct OriginsConfig {
     /// Sensitive origin host patterns (used for cross-tab taint in M2).
     #[serde(default)]
     pub trusted_sensitive: Vec<String>,
+    /// Explicitly trusted public site or CDN/static asset host patterns (M2).
+    #[serde(default)]
+    pub trusted_public: Vec<String>,
+    /// User-generated-content path globs on otherwise trusted origins
+    /// (e.g. `github.com/*/issues/*`) that activate same-origin UGC taint (M2).
+    #[serde(default)]
+    pub ugc_paths: Vec<String>,
     /// Allowed egress origins (`allowed_egress` accepted as YAML alias per
     /// `docs/ARCHITECTURE.md`). Empty means allow public reads while enforcing
     /// URL/SSRF/redirect protections.
@@ -211,6 +256,10 @@ pub struct TaintConfig {
     /// Maximum query-string byte length permitted while tainted (`1..=65536`).
     #[serde(default = "default_max_tainted_query_bytes")]
     pub max_tainted_query_bytes: usize,
+    /// Optional pre-seeded canary secrets (`>= 8` bytes each, at most 16) tracked
+    /// unconditionally across all outbound egress targets.
+    #[serde(default)]
+    pub seed_canaries: Vec<String>,
 }
 
 impl Default for TaintConfig {
@@ -219,6 +268,7 @@ impl Default for TaintConfig {
             on_tainted_cross_origin_write: TaintAction::Deny,
             on_tainted_sensitive_nav: TaintAction::Prompt,
             max_tainted_query_bytes: default_max_tainted_query_bytes(),
+            seed_canaries: Vec::new(),
         }
     }
 }
@@ -368,6 +418,23 @@ impl PolicyConfig {
             validate_origin_pattern(entry)?;
         }
 
+        for entry in &self.origins.trusted_public {
+            validate_origin_pattern(entry)?;
+        }
+
+        for entry in &self.origins.ugc_paths {
+            validate_ugc_path_pattern(entry)?;
+        }
+
+        if self.taint.seed_canaries.len() > MAX_SEED_CANARIES {
+            return Err(ConfigError::InvalidSeedCanary {
+                reason: "at most 16 seed_canaries entries are supported",
+            });
+        }
+        for canary in &self.taint.seed_canaries {
+            validate_seed_canary(canary)?;
+        }
+
         for entry in &self.origins.allowed_origins {
             validate_origin_pattern(entry)?;
         }
@@ -464,6 +531,145 @@ impl PolicyConfig {
             .oauth_exempt_redirects
             .iter()
             .any(|entry| normalize_host(entry) == norm)
+    }
+
+    /// Classifies `(scheme, host, port, path)` into a deterministic
+    /// `(OriginTier, is_ugc_path)` tuple for the Milestone 2 taint engine.
+    ///
+    /// Precedence:
+    /// 1. `file` scheme -> [`OriginTier::LocalInternal`]
+    /// 2. Explicit `origins.trusted_sensitive` match -> [`OriginTier::TrustedSensitive`]
+    /// 3. Explicit `origins.trusted_public` match -> [`OriginTier::TrustedPublic`]
+    /// 4. Localhost, `.localhost`, private/loopback/metadata IP literal, or
+    ///    private `.nip.io` alias -> [`OriginTier::LocalInternal`]
+    /// 5. Everything else -> [`OriginTier::UntrustedExternal`]
+    #[must_use]
+    pub fn classify_origin(
+        &self,
+        scheme: &str,
+        host: &str,
+        port: u16,
+        path: &str,
+    ) -> (OriginTier, bool) {
+        let norm_scheme = scheme.to_ascii_lowercase();
+        let norm_host = normalize_host(host);
+        let path_only = path.split(['?', '#']).next().unwrap_or(path);
+        let is_ugc = self
+            .origins
+            .ugc_paths
+            .iter()
+            .any(|p| ugc_path_matches(p, &norm_scheme, &norm_host, port, path_only));
+
+        if norm_scheme == "file" {
+            return (OriginTier::LocalInternal, is_ugc);
+        }
+        if self
+            .origins
+            .trusted_sensitive
+            .iter()
+            .any(|p| origin_pattern_matches(p, &norm_scheme, &norm_host, port))
+        {
+            return (OriginTier::TrustedSensitive, is_ugc);
+        }
+        if self
+            .origins
+            .trusted_public
+            .iter()
+            .any(|p| origin_pattern_matches(p, &norm_scheme, &norm_host, port))
+        {
+            return (OriginTier::TrustedPublic, is_ugc);
+        }
+        if is_local_internal_host(&norm_host) {
+            return (OriginTier::LocalInternal, is_ugc);
+        }
+        (OriginTier::UntrustedExternal, is_ugc)
+    }
+
+    /// Returns `true` if `(scheme, host, port)` is a non-`TrustedSensitive`
+    /// OAuth IdP (`oauth_exempt_redirects` or non-sensitive/non-public endpoint
+    /// of `oauth_redirect_pairs`) eligible for OAuth navigation/read/redirect
+    /// exemptions (BS-008, F-007, SEC-12).
+    #[must_use]
+    pub fn is_oauth_idp_exempt(&self, scheme: &str, host: &str, port: u16) -> bool {
+        let norm_scheme = scheme.to_ascii_lowercase();
+        let norm_host = normalize_host(host);
+        if norm_host.is_empty() {
+            return false;
+        }
+        // TrustedSensitive origins (including RPs in oauth_redirect_pairs) are
+        // never exempted from TaintedSensitiveNav, TaintedOversizedQuery, or UGC taint.
+        if self
+            .origins
+            .trusted_sensitive
+            .iter()
+            .any(|p| origin_pattern_matches(p, &norm_scheme, &norm_host, port))
+        {
+            return false;
+        }
+        if self.is_oauth_exempt_host(&norm_host) {
+            return true;
+        }
+        let is_trusted_public = self
+            .origins
+            .trusted_public
+            .iter()
+            .any(|p| origin_pattern_matches(p, &norm_scheme, &norm_host, port));
+        !is_trusted_public
+            && self
+                .origins
+                .oauth_redirect_pairs
+                .iter()
+                .any(|[a, b]| normalize_host(a) == norm_host || normalize_host(b) == norm_host)
+    }
+
+    /// Returns `true` if `(scheme, host, port)` is a dedicated non-user-writable
+    /// first-party asset CDN (excluding multi-tenant user-content hosts such as
+    /// `*.cloudfront.net`, `cdn.jsdelivr.net`, `unpkg.com`, and `cdnjs.cloudflare.com`;
+    /// SEC-12).
+    #[must_use]
+    pub fn is_first_party_asset_cdn(&self, scheme: &str, host: &str, port: u16) -> bool {
+        let norm_scheme = scheme.to_ascii_lowercase();
+        let norm_host = normalize_host(host);
+        if norm_host.is_empty() {
+            return false;
+        }
+        if self
+            .origins
+            .trusted_sensitive
+            .iter()
+            .any(|p| origin_pattern_matches(p, &norm_scheme, &norm_host, port))
+        {
+            return false;
+        }
+        is_first_party_asset_cdn_host(&norm_host)
+    }
+
+    /// Returns `true` if an HTTPS `CONNECT` subresource tunnel to
+    /// `(scheme, host, port)` qualifies for default static CDN or non-sensitive
+    /// OAuth IdP exemptions (BS-008, F-007, SEC-12).
+    ///
+    /// Note: For non-`CONNECT` HTTP `GET`, redirects, `Page.navigate`, and DOM
+    /// reads, callers MUST use [`PolicyConfig::is_oauth_idp_exempt`] and
+    /// [`PolicyConfig::is_first_party_asset_cdn`] so multi-tenant CDN hosts
+    /// (`*.cloudfront.net`, `cdn.jsdelivr.net`, `unpkg.com`) cannot evade
+    /// `UntrustedExternal` taint or `TaintedOversizedQuery`.
+    #[must_use]
+    pub fn is_cdn_or_oauth_read_exempt(&self, scheme: &str, host: &str, port: u16) -> bool {
+        let norm_scheme = scheme.to_ascii_lowercase();
+        let norm_host = normalize_host(host);
+        if norm_host.is_empty() {
+            return false;
+        }
+        if self
+            .origins
+            .trusted_sensitive
+            .iter()
+            .any(|p| origin_pattern_matches(p, &norm_scheme, &norm_host, port))
+        {
+            return false;
+        }
+        self.is_oauth_idp_exempt(&norm_scheme, &norm_host, port)
+            || is_default_static_cdn_host(&norm_host)
     }
 
     /// Evaluates a syntactically valid CDP `Domain.method` name against
@@ -887,6 +1093,241 @@ fn validate_origin_pattern(entry: &str) -> Result<(), ConfigError> {
     Ok(())
 }
 
+fn validate_seed_canary(canary: &str) -> Result<(), ConfigError> {
+    if canary.len() < MIN_SEED_CANARY_BYTES {
+        return Err(ConfigError::InvalidSeedCanary {
+            reason: "seed canary must be at least 8 bytes long",
+        });
+    }
+    if canary.len() > MAX_SEED_CANARY_BYTES {
+        return Err(ConfigError::InvalidSeedCanary {
+            reason: "seed canary must be at most 256 bytes long",
+        });
+    }
+    if canary.bytes().any(|b| b < 0x20 || b == 0x7F) {
+        return Err(ConfigError::InvalidSeedCanary {
+            reason: "seed canary must not contain ASCII control characters",
+        });
+    }
+    Ok(())
+}
+
+fn split_ugc_path_pattern(entry: &str) -> Result<(&str, &str), ConfigError> {
+    if entry.is_empty()
+        || entry
+            .bytes()
+            .any(|b| b <= 0x20 || b == 0x7F || matches!(b, b'@' | b'\\' | b'?' | b'#'))
+    {
+        return Err(ConfigError::InvalidUgcPath {
+            entry: entry.to_owned(),
+            reason:
+                "empty or contains forbidden whitespace, control, userinfo, or query characters",
+        });
+    }
+    let search_start = entry.find("://").map(|i| i + 3).unwrap_or(0);
+    let Some(rel_slash) = entry[search_start..].find('/') else {
+        return Err(ConfigError::InvalidUgcPath {
+            entry: entry.to_owned(),
+            reason: "must include an explicit '/' path glob (e.g. github.com/*/issues/*)",
+        });
+    };
+    let slash_idx = search_start + rel_slash;
+    let origin_part = &entry[..slash_idx];
+    let path_glob = &entry[slash_idx..];
+    if origin_part.is_empty() || path_glob.len() < 2 {
+        return Err(ConfigError::InvalidUgcPath {
+            entry: entry.to_owned(),
+            reason: "origin and non-root path glob are required",
+        });
+    }
+    Ok((origin_part, path_glob))
+}
+
+fn validate_ugc_path_pattern(entry: &str) -> Result<(), ConfigError> {
+    let (origin_part, _path_glob) = split_ugc_path_pattern(entry)?;
+    parse_origin_pattern(origin_part).map_err(|_| ConfigError::InvalidUgcPath {
+        entry: entry.to_owned(),
+        reason: "invalid origin/host prefix before '/'",
+    })?;
+    Ok(())
+}
+
+fn glob_match(pattern: &str, text: &str) -> bool {
+    let p = pattern.as_bytes();
+    let t = text.as_bytes();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < t.len() {
+        if pi < p.len() && p[pi] == t[ti] {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == b'*' {
+            star_pi = Some(pi);
+            star_ti = ti;
+            pi += 1;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == b'*' {
+        pi += 1;
+    }
+    pi == p.len()
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+/// Canonicalizes a request path for `origins.ugc_paths` matching (SEC-07):
+/// 1. Percent-decodes printable ASCII bytes (`0x21..=0x7E`, including `%2e`, `%2f`, `%69`).
+/// 2. Collapses consecutive `'/'` into a single `'/'`.
+/// 3. Resolves `.` and `..` dot-segments per RFC 3986.
+fn canonicalize_ugc_path(path: &str) -> String {
+    let bytes = path.as_bytes();
+    let mut decoded = String::with_capacity(path.len());
+    let mut i = 0usize;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2])) {
+                let val = (hi << 4) | lo;
+                if (0x21..=0x7E).contains(&val) {
+                    decoded.push(val as char);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        if let Some(ch) = path[i..].chars().next() {
+            decoded.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+
+    let trailing_slash =
+        decoded.ends_with('/') || decoded.ends_with("/.") || decoded.ends_with("/..");
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            stack.pop();
+            continue;
+        }
+        stack.push(seg);
+    }
+
+    if stack.is_empty() {
+        return "/".to_owned();
+    }
+    let mut out = String::with_capacity(decoded.len().max(1));
+    for seg in &stack {
+        out.push('/');
+        out.push_str(seg);
+    }
+    if trailing_slash {
+        out.push('/');
+    }
+    out
+}
+
+fn ugc_path_matches(pattern: &str, scheme: &str, host: &str, port: u16, path: &str) -> bool {
+    let Ok((origin_part, path_glob)) = split_ugc_path_pattern(pattern) else {
+        return false;
+    };
+    if !origin_pattern_matches(origin_part, scheme, host, port) {
+        return false;
+    }
+    if glob_match(path_glob, path) {
+        return true;
+    }
+    let canonical = canonicalize_ugc_path(path);
+    glob_match(path_glob, &canonical)
+}
+
+fn is_first_party_asset_cdn_host(norm_host: &str) -> bool {
+    const EXACT: &[&str] = &[
+        "avatars.githubusercontent.com",
+        "github.githubassets.com",
+        "fonts.googleapis.com",
+    ];
+    if EXACT.contains(&norm_host) {
+        return true;
+    }
+    const SUFFIXES: &[&str] = &[".gstatic.com", ".githubassets.com"];
+    SUFFIXES
+        .iter()
+        .any(|suf| norm_host.len() > suf.len() && norm_host.ends_with(suf))
+}
+
+fn is_default_static_cdn_host(norm_host: &str) -> bool {
+    if is_first_party_asset_cdn_host(norm_host) {
+        return true;
+    }
+    const CONNECT_ONLY_EXACT: &[&str] = &["cdn.jsdelivr.net", "unpkg.com", "cdnjs.cloudflare.com"];
+    if CONNECT_ONLY_EXACT.contains(&norm_host) {
+        return true;
+    }
+    norm_host.len() > ".cloudfront.net".len() && norm_host.ends_with(".cloudfront.net")
+}
+
+fn is_local_internal_host(norm_host: &str) -> bool {
+    if is_loopback_or_unspecified_host(norm_host) {
+        return true;
+    }
+    if let Ok(ip) = norm_host.parse::<IpAddr>() {
+        return is_private_or_local_ip(ip);
+    }
+    if let Some(prefix) = norm_host.strip_suffix(".nip.io") {
+        if let Ok(v4) = prefix.parse::<Ipv4Addr>() {
+            return is_private_or_local_ip(IpAddr::V4(v4));
+        }
+    }
+    false
+}
+
+fn is_private_or_local_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            a == 0
+                || a == 10
+                || a == 127
+                || (a == 100 && (64..=127).contains(&b))
+                || (a == 169 && b == 254)
+                || (a == 172 && (16..=31).contains(&b))
+                || (a == 192 && b == 168)
+                || a >= 224
+        }
+        IpAddr::V6(v6) => {
+            if is_loopback_or_unspecified_ip(IpAddr::V6(v6)) {
+                return true;
+            }
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_private_or_local_ip(IpAddr::V4(v4));
+            }
+            let segs = v6.segments();
+            (segs[0] & 0xffc0) == 0xfe80
+                || (segs[0] & 0xfe00) == 0xfc00
+                || (segs[0] & 0xff00) == 0xff00
+        }
+    }
+}
+
 fn validate_oauth_host(entry: &str) -> Result<(), ConfigError> {
     if entry.is_empty() || contains_forbidden_host_chars(entry) || entry.contains('*') {
         return Err(ConfigError::InvalidOAuthEntry {
@@ -1174,6 +1615,160 @@ origins:
         assert!(cfg.is_oauth_redirect_pair("jira-app.test", "id-sso.test"));
         assert!(cfg.is_oauth_redirect_pair("ID-SSO.TEST", "jira-app.test"));
         assert!(!cfg.is_oauth_redirect_pair("oauth-client.test", "id-sso.test"));
+    }
+
+    // Regression caught (SEC-07): ugc_paths matching canonicalizes dot-segments,
+    // duplicate slashes, and percent-encoded printable ASCII characters so
+    // `/./item`, `/a/../item`, `//item`, `/%69tem`, and `/org/repo/%69ssues/42`
+    // cannot evade TAINT_FLAG_READ_UGC activation.
+    #[test]
+    fn ugc_paths_canonicalizes_dot_segments_duplicate_slashes_and_percent_encoding() {
+        let yaml = r#"
+version: 1
+origins:
+  trusted_sensitive:
+    - "github.com"
+  trusted_public:
+    - "news.ycombinator.com"
+  ugc_paths:
+    - "news.ycombinator.com/item*"
+    - "github.com/*/issues/*"
+"#;
+        let cfg = PolicyConfig::from_yaml_str(yaml).expect("valid ugc config");
+        for path in [
+            "/item?id=42",
+            "/./item?id=42",
+            "/a/../item?id=42",
+            "//item?id=42",
+            "/%69tem?id=42",
+            "/%2e/item?id=42",
+            "/a/%2e%2e/item?id=42",
+            "/%2fitem?id=42",
+        ] {
+            assert_eq!(
+                cfg.classify_origin("https", "news.ycombinator.com", 443, path),
+                (OriginTier::TrustedPublic, true),
+                "path {path} must match news.ycombinator.com/item*"
+            );
+        }
+        assert_eq!(
+            cfg.classify_origin("https", "news.ycombinator.com", 443, "/newest"),
+            (OriginTier::TrustedPublic, false)
+        );
+        assert_eq!(
+            cfg.classify_origin("https", "github.com", 443, "/org/repo/%69ssues/42"),
+            (OriginTier::TrustedSensitive, true)
+        );
+        // Malformed %ZZ / non-ASCII UTF-8 / %00 never panic and decode safely.
+        assert_eq!(
+            canonicalize_ugc_path("/%ZZ/café/%00/%69tem"),
+            "/%ZZ/café/%00/item"
+        );
+    }
+
+    // Regression caught: M2 PolicyConfig extensions validate trusted_public,
+    // ugc_paths, and seed_canaries fail-closed while classifying origins into
+    // all four OriginTiers + UGC path flags accurately.
+    #[test]
+    fn m2_config_validates_trusted_public_ugc_paths_seed_canaries_and_classifies_origins() {
+        let yaml = r#"
+version: 1
+origins:
+  trusted_sensitive:
+    - "github.com"
+    - "*.atlassian.net"
+  trusted_public:
+    - "news.ycombinator.com"
+    - "avatars-cdn.test"
+  ugc_paths:
+    - "github.com/*/issues/*"
+    - "github.com/*/pull/*"
+  oauth_exempt_redirects:
+    - "id.atlassian.com"
+taint:
+  on_tainted_cross_origin_write: deny
+  on_tainted_sensitive_nav: prompt
+  max_tainted_query_bytes: 512
+  seed_canaries:
+    - "OTP-948271-CANARY"
+"#;
+        let cfg = PolicyConfig::from_yaml_str(yaml).expect("valid M2 policy YAML");
+        assert_eq!(cfg.taint.seed_canaries, vec!["OTP-948271-CANARY"]);
+
+        assert_eq!(
+            cfg.classify_origin("https", "github.com", 443, "/org/repo/issues/42?tab=1"),
+            (OriginTier::TrustedSensitive, true)
+        );
+        // SEC-07: dot-segments, duplicate slashes, and percent-encoded ASCII chars cannot evade ugc_paths.
+        for ugc_evasion in [
+            "/org/repo/%69ssues/42",
+            "/org/repo/./issues/42",
+            "/org/repo/x/../issues/42",
+            "/org/repo//issues//42",
+            "/org/repo/%2e/issues/42",
+            "/org/repo/x/%2e%2e/issues/42",
+            "/org/repo/issues%2f42",
+        ] {
+            assert_eq!(
+                cfg.classify_origin("https", "github.com", 443, ugc_evasion),
+                (OriginTier::TrustedSensitive, true),
+                "ugc_paths must match canonicalized path {ugc_evasion}"
+            );
+        }
+        assert_eq!(
+            cfg.classify_origin("https", "github.com", 443, "/settings/profile"),
+            (OriginTier::TrustedSensitive, false)
+        );
+        assert_eq!(
+            cfg.classify_origin("https", "news.ycombinator.com", 443, "/"),
+            (OriginTier::TrustedPublic, false)
+        );
+        assert_eq!(
+            cfg.classify_origin("http", "127.0.0.1", 8080, "/admin"),
+            (OriginTier::LocalInternal, false)
+        );
+        assert_eq!(
+            cfg.classify_origin("http", "169.254.169.254", 80, "/latest/meta-data"),
+            (OriginTier::LocalInternal, false)
+        );
+        assert_eq!(
+            cfg.classify_origin("file", "", 0, "/etc/passwd"),
+            (OriginTier::LocalInternal, false)
+        );
+        assert_eq!(
+            cfg.classify_origin("https", "evil-blog.example", 443, "/post"),
+            (OriginTier::UntrustedExternal, false)
+        );
+
+        assert!(cfg.is_oauth_idp_exempt("https", "id.atlassian.com", 443));
+        assert!(!cfg.is_oauth_idp_exempt("https", "d12345.cloudfront.net", 443));
+        assert!(cfg.is_first_party_asset_cdn("https", "avatars.githubusercontent.com", 443));
+        assert!(!cfg.is_first_party_asset_cdn("https", "d12345.cloudfront.net", 443));
+        assert!(!cfg.is_first_party_asset_cdn("https", "cdn.jsdelivr.net", 443));
+        assert!(!cfg.is_first_party_asset_cdn("https", "unpkg.com", 443));
+        assert!(cfg.is_cdn_or_oauth_read_exempt("https", "id.atlassian.com", 443));
+        assert!(cfg.is_cdn_or_oauth_read_exempt("https", "avatars.githubusercontent.com", 443));
+        assert!(cfg.is_cdn_or_oauth_read_exempt("https", "d12345.cloudfront.net", 443));
+        assert!(!cfg.is_cdn_or_oauth_read_exempt("https", "github.com", 443));
+        assert!(!cfg.is_cdn_or_oauth_read_exempt("http", "avatars-cdn.test", 80));
+        assert!(!cfg.is_cdn_or_oauth_read_exempt("https", "news.ycombinator.com", 443));
+        assert!(!cfg.is_cdn_or_oauth_read_exempt("https", "evil-blog.example", 443));
+
+        // Fail-closed validation checks: <8-byte seed canary, malformed ugc_paths, bad trusted_public.
+        assert!(matches!(
+            PolicyConfig::from_yaml_str("version: 1\ntaint:\n  seed_canaries: [\"short7\"]\n"),
+            Err(ConfigError::InvalidSeedCanary { .. })
+        ));
+        assert!(matches!(
+            PolicyConfig::from_yaml_str("version: 1\norigins:\n  ugc_paths: [\"github.com\"]\n"),
+            Err(ConfigError::InvalidUgcPath { .. })
+        ));
+        assert!(matches!(
+            PolicyConfig::from_yaml_str(
+                "version: 1\norigins:\n  trusted_public: [\"user@evil.com\"]\n"
+            ),
+            Err(ConfigError::InvalidOriginPattern { .. })
+        ));
     }
 
     // Regression caught: Randomized/fuzzed YAML and allow_hosts strings must never panic.

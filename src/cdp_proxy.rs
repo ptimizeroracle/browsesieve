@@ -23,6 +23,7 @@
 use std::io;
 use std::net::SocketAddr;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::task::{Context, Poll};
 use std::time::Duration;
@@ -59,6 +60,9 @@ const MAX_CDP_NESTING_DEPTH: usize = 4;
 
 /// Maximum inbound/outbound channel capacity for the WebSocket client writer.
 const WS_WRITE_CHANNEL_CAPACITY: usize = 256;
+
+/// Monotonic per-connection ID generator for passive CDP frame correlation.
+static NEXT_CDP_CONN_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Errors returned when configuring or starting [`CdpProxy`].
 #[derive(Debug, Error)]
@@ -227,6 +231,9 @@ pub struct CdpCommandContext {
     pub id: Option<Value>,
     /// Flattened CDP `sessionId` when present.
     pub session_id: Option<String>,
+    /// Target identifier when unwrapped from `Target.sendMessageToTarget`
+    /// carrying `params.targetId` (SEC-03).
+    pub target_id: Option<String>,
     /// Validated `Domain.method` name.
     pub method: String,
     /// Optional command `params` value.
@@ -237,12 +244,22 @@ pub struct CdpCommandContext {
 
 /// Narrow synchronous extension seam for Milestone 2 taint tracking and
 /// AXTree/DOMSnapshot hygiene.
+///
+/// All M2 connection-scoped methods default cleanly to the M1 methods so
+/// existing M1 implementers continue compiling unchanged.
 pub trait CdpHook: Send + Sync {
     /// Invoked on every syntactically valid client CDP command (including
     /// commands nested inside `Target.sendMessageToTarget`) after static policy
     /// checks pass.
     fn on_client_command(&self, _ctx: &CdpCommandContext) -> HookDecision {
         HookDecision::Allow
+    }
+
+    /// Connection-scoped variant of [`CdpHook::on_client_command`] receiving the
+    /// monotonic WebSocket `conn_id` for passive `(conn_id, session_id, id)`
+    /// correlation (DD-02). Defaults to delegating to [`CdpHook::on_client_command`].
+    fn on_client_command_for_conn(&self, _conn_id: u64, ctx: &CdpCommandContext) -> HookDecision {
+        self.on_client_command(ctx)
     }
 
     /// Invoked on every upstream Chromium -> client CDP text frame.
@@ -252,6 +269,22 @@ pub trait CdpHook: Send + Sync {
     fn on_upstream_message(&self, _raw_json: &str) -> Option<String> {
         None
     }
+
+    /// Connection-scoped variant of [`CdpHook::on_upstream_message`] receiving
+    /// the monotonic WebSocket `conn_id` (DD-02). Defaults to delegating to
+    /// [`CdpHook::on_upstream_message`].
+    fn on_upstream_frame(&self, _conn_id: u64, raw_json: &str) -> Option<String> {
+        self.on_upstream_message(raw_json)
+    }
+
+    /// Invoked when a proxied CDP WebSocket connection is established with its
+    /// monotonic `conn_id` and client request path (e.g. `/devtools/page/<id>`),
+    /// enabling passive target-to-context attribution (SEC-03).
+    fn on_ws_connection_opened(&self, _conn_id: u64, _client_path: &str) {}
+
+    /// Invoked when a proxied CDP WebSocket connection terminates so hooks can
+    /// reclaim any per-connection correlation state cleanly.
+    fn on_connection_closed(&self, _conn_id: u64) {}
 }
 
 /// Default no-op [`CdpHook`] used in Milestone 1.
@@ -799,13 +832,16 @@ async fn handle_ws_connection(stream: PrefixedStream<TcpStream>, state: Arc<CdpS
         let _ = client_sink.close().await;
     });
 
+    let conn_id = NEXT_CDP_CONN_ID.fetch_add(1, Ordering::Relaxed);
+    state.hook.on_ws_connection_opened(conn_id, &client_path);
     let up_to_client_tx = client_tx.clone();
     let up_state = Arc::clone(&state);
     let upstream_to_client = tokio::spawn(async move {
         while let Some(Ok(msg)) = upstream_stream.next().await {
             let out_msg = match msg {
                 Message::Text(text) => {
-                    if let Some(rewritten) = up_state.hook.on_upstream_message(text.as_str()) {
+                    if let Some(rewritten) = up_state.hook.on_upstream_frame(conn_id, text.as_str())
+                    {
                         Message::Text(rewritten.into())
                     } else {
                         Message::Text(text)
@@ -826,7 +862,8 @@ async fn handle_ws_connection(stream: PrefixedStream<TcpStream>, state: Arc<CdpS
     while let Some(Ok(msg)) = client_stream.next().await {
         match msg {
             Message::Text(text) => {
-                match evaluate_client_cdp_frame(
+                match evaluate_client_cdp_frame_for_conn(
+                    conn_id,
                     text.as_str(),
                     &state.config,
                     state.hook.as_ref(),
@@ -890,6 +927,7 @@ async fn handle_ws_connection(stream: PrefixedStream<TcpStream>, state: Arc<CdpS
     drop(client_tx);
     let _ = upstream_to_client.await;
     let _ = client_writer.await;
+    state.hook.on_connection_closed(conn_id);
 }
 
 /// Evaluation outcome for one client -> Chromium CDP WebSocket text frame.
@@ -919,16 +957,31 @@ pub fn evaluate_client_cdp_frame(
     hook: &dyn CdpHook,
     audit: &dyn AuditSink,
 ) -> CdpFrameDisposition {
-    evaluate_cdp_frame_depth(raw_text, config, hook, audit, 0, None)
+    evaluate_client_cdp_frame_for_conn(0, raw_text, config, hook, audit)
 }
 
+/// Connection-scoped variant of [`evaluate_client_cdp_frame`] forwarding
+/// `conn_id` to [`CdpHook::on_client_command_for_conn`].
+pub fn evaluate_client_cdp_frame_for_conn(
+    conn_id: u64,
+    raw_text: &str,
+    config: &PolicyConfig,
+    hook: &dyn CdpHook,
+    audit: &dyn AuditSink,
+) -> CdpFrameDisposition {
+    evaluate_cdp_frame_depth(conn_id, raw_text, config, hook, audit, 0, None, None)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn evaluate_cdp_frame_depth(
+    conn_id: u64,
     raw_text: &str,
     config: &PolicyConfig,
     hook: &dyn CdpHook,
     audit: &dyn AuditSink,
     depth: usize,
     inherited_session_id: Option<&str>,
+    inherited_target_id: Option<&str>,
 ) -> CdpFrameDisposition {
     if depth >= MAX_CDP_NESTING_DEPTH {
         audit.record(AuditEvent::new(
@@ -1078,11 +1131,12 @@ fn evaluate_cdp_frame_depth(
     let ctx = CdpCommandContext {
         id: id.clone(),
         session_id: session_id.clone(),
+        target_id: inherited_target_id.map(str::to_owned),
         method: method.to_owned(),
         params: params.clone(),
         nested_in_send_message: depth > 0,
     };
-    match hook.on_client_command(&ctx) {
+    match hook.on_client_command_for_conn(conn_id, &ctx) {
         HookDecision::Allow => {}
         HookDecision::Audit { reason } => {
             audited = true;
@@ -1149,14 +1203,25 @@ fn evaluate_cdp_frame_depth(
                 ),
             };
         };
-        let nested_sid = params_obj
-            .get("sessionId")
+        // Do NOT inherit the outer flattened `session_id` into `Target.sendMessageToTarget`:
+        // when `params.sessionId` is omitted and `params.targetId` addresses another target,
+        // inheriting an outer clean session would misattribute the inner command (SEC-04).
+        let nested_sid = params_obj.get("sessionId").and_then(Value::as_str);
+        let nested_target_id = params_obj
+            .get("targetId")
             .and_then(Value::as_str)
-            .or(session_id.as_deref());
+            .or(inherited_target_id);
 
-        if let CdpFrameDisposition::Reject { error_json } =
-            evaluate_cdp_frame_depth(inner_msg, config, hook, audit, depth + 1, nested_sid)
-        {
+        if let CdpFrameDisposition::Reject { error_json } = evaluate_cdp_frame_depth(
+            conn_id,
+            inner_msg,
+            config,
+            hook,
+            audit,
+            depth + 1,
+            nested_sid,
+            nested_target_id,
+        ) {
             // Extract inner error message and wrap cleanly under the outer command id/sessionId.
             let inner_msg_text = serde_json::from_str::<Value>(&error_json)
                 .ok()

@@ -49,6 +49,15 @@ use crate::config::{
 /// instance (bounded FIFO ring; prevents unbounded memory growth).
 const MAX_AUTHORIZED_OAUTH_ORIGINS: usize = 64;
 
+/// Maximum non-WebSocket HTTP request body size collected before dialing
+/// upstream so [`EgressHook::on_request`] can inspect POST/PUT payloads
+/// fail-closed (DD-03: 4 MiB).
+pub const MAX_EGRESS_INSPECT_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+/// Maximum plain-HTTP response body prefix forwarded to [`EgressHook::on_response`]
+/// for passive `TrustedSensitive` token observation (64 KiB).
+pub const MAX_EGRESS_RESPONSE_PREFIX_BYTES: usize = 64 * 1024;
+
 /// Errors surfaced when starting the egress proxy or resolving hostnames.
 #[derive(Debug, Error)]
 pub enum EgressError {
@@ -253,6 +262,11 @@ pub struct EgressRequestContext {
     pub is_websocket_upgrade: bool,
     /// Validated upstream socket address selected for dialing.
     pub resolved_addr: SocketAddr,
+    /// Client request headers (including optional `Proxy-Authorization` context tag).
+    pub headers: HeaderMap,
+    /// Bounded request body (`<= 4 MiB`) collected before upstream `TcpStream::connect`
+    /// for non-WebSocket HTTP requests; empty for WebSocket upgrades.
+    pub body: Bytes,
 }
 
 /// Context passed to [`EgressHook::on_redirect`].
@@ -262,6 +276,8 @@ pub struct EgressRedirectContext {
     pub source_url: ParsedHttpUrl,
     /// Validated redirect destination URL.
     pub target_url: ParsedHttpUrl,
+    /// Raw un-normalized `Location` or `Refresh` target string from the upstream response.
+    pub raw_target: String,
     /// HTTP status code (`301`..`308`, or `200` for `Refresh`).
     pub status: u16,
 }
@@ -273,11 +289,27 @@ pub struct EgressConnectContext {
     pub authority: ParsedConnectAuthority,
     /// Validated upstream socket address selected for dialing.
     pub resolved_addr: SocketAddr,
+    /// Client `CONNECT` request headers (including optional `Proxy-Authorization`).
+    pub headers: HeaderMap,
+}
+
+/// Context passed to [`EgressHook::on_response`] for plain-HTTP responses.
+#[derive(Debug, Clone)]
+pub struct EgressResponseContext {
+    /// Validated request URL that produced this response.
+    pub url: ParsedHttpUrl,
+    /// Upstream HTTP status code.
+    pub status: u16,
+    /// Upstream HTTP response headers.
+    pub headers: HeaderMap,
+    /// Bounded response body prefix (`<= 64 KiB`) for passive sensitive-token observation.
+    pub body_prefix: Bytes,
 }
 
 /// Narrow synchronous extension seam for Milestone 2 taint and canary modules.
 pub trait EgressHook: Send + Sync {
-    /// Invoked after URL, origin, and post-DNS SSRF checks succeed on HTTP/WS requests.
+    /// Invoked after URL, origin, post-DNS SSRF, and bounded body collection
+    /// succeed on HTTP/WS requests, strictly before `TcpStream::connect`.
     fn on_request(&self, _ctx: &EgressRequestContext) -> HookDecision {
         HookDecision::Allow
     }
@@ -289,6 +321,12 @@ pub trait EgressHook: Send + Sync {
 
     /// Invoked after authority, origin, and post-DNS SSRF checks succeed on `CONNECT`.
     fn on_connect(&self, _ctx: &EgressConnectContext) -> HookDecision {
+        HookDecision::Allow
+    }
+
+    /// Invoked on plain-HTTP upstream responses after redirect validation passes
+    /// and before returning the response to the browser.
+    fn on_response(&self, _ctx: &EgressResponseContext) -> HookDecision {
         HookDecision::Allow
     }
 }
@@ -942,11 +980,120 @@ async fn handle_proxy_request(
     };
 
     let is_ws = is_websocket_upgrade_request(req.headers());
+
+    if is_ws {
+        let req_ctx = EgressRequestContext {
+            method: method_str.clone(),
+            url: parsed.clone(),
+            is_websocket_upgrade: true,
+            resolved_addr: validated_addr,
+            headers: req.headers().clone(),
+            body: Bytes::new(),
+        };
+        match state.hook.on_request(&req_ctx) {
+            HookDecision::Allow => {}
+            HookDecision::Audit { reason } => {
+                state.audit.record(
+                    AuditEvent::new(AuditComponent::Egress, AuditAction::Audit, reason)
+                        .with_method(&method_str)
+                        .with_url(&raw_uri)
+                        .with_host(&parsed.host),
+                );
+            }
+            HookDecision::Deny { reason } => {
+                return deny_json(
+                    &state,
+                    &method_str,
+                    &raw_uri,
+                    &parsed.host,
+                    &EgressBlockReason::HookDenied(reason),
+                );
+            }
+        }
+
+        let upstream_tcp = match TcpStream::connect(validated_addr).await {
+            Ok(stream) => stream,
+            Err(_) => {
+                return error_json(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_connect_failed",
+                    &state,
+                    &method_str,
+                    &raw_uri,
+                    &parsed.host,
+                );
+            }
+        };
+
+        let (mut sender, conn) = match hyper::client::conn::http1::Builder::new()
+            .preserve_header_case(true)
+            .handshake(TokioIo::new(upstream_tcp))
+            .await
+        {
+            Ok(pair) => pair,
+            Err(_) => {
+                return error_json(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_handshake_failed",
+                    &state,
+                    &method_str,
+                    &raw_uri,
+                    &parsed.host,
+                );
+            }
+        };
+        tokio::spawn(async move {
+            let _ = conn.with_upgrades().await;
+        });
+
+        return handle_websocket_upgrade(
+            &mut req,
+            &mut sender,
+            &parsed,
+            &method_str,
+            &raw_uri,
+            &state,
+        )
+        .await;
+    }
+
+    // Non-WebSocket HTTP request (DD-03): collect bounded body (<= 4 MiB)
+    // BEFORE invoking EgressHook::on_request and BEFORE TcpStream::connect!
+    let content_length_too_large = req
+        .headers()
+        .get(http::header::CONTENT_LENGTH)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .is_some_and(|len| len > MAX_EGRESS_INSPECT_BODY_BYTES);
+    if content_length_too_large {
+        return payload_too_large_json(&state, &method_str, &raw_uri, &parsed.host);
+    }
+
+    let (parts, body) = req.into_parts();
+    let collected = match collect_bounded_body(body, MAX_EGRESS_INSPECT_BODY_BYTES).await {
+        Ok(b) => b,
+        Err(BodyCollectError::TooLarge) => {
+            return payload_too_large_json(&state, &method_str, &raw_uri, &parsed.host);
+        }
+        Err(BodyCollectError::ReadFailed) => {
+            return error_json(
+                StatusCode::BAD_REQUEST,
+                "request_body_read_failed",
+                &state,
+                &method_str,
+                &raw_uri,
+                &parsed.host,
+            );
+        }
+    };
+
     let req_ctx = EgressRequestContext {
         method: method_str.clone(),
         url: parsed.clone(),
-        is_websocket_upgrade: is_ws,
+        is_websocket_upgrade: false,
         resolved_addr: validated_addr,
+        headers: parts.headers.clone(),
+        body: collected.clone(),
     };
     match state.hook.on_request(&req_ctx) {
         HookDecision::Allow => {}
@@ -968,6 +1115,19 @@ async fn handle_proxy_request(
             );
         }
     }
+
+    let origin_uri: Uri = match parsed.path_and_query.parse() {
+        Ok(uri) => uri,
+        Err(_) => {
+            return deny_json(
+                &state,
+                &method_str,
+                &raw_uri,
+                &parsed.host,
+                &EgressBlockReason::MalformedUrl,
+            );
+        }
+    };
 
     let upstream_tcp = match TcpStream::connect(validated_addr).await {
         Ok(stream) => stream,
@@ -1003,46 +1163,6 @@ async fn handle_proxy_request(
     tokio::spawn(async move {
         let _ = conn.with_upgrades().await;
     });
-
-    if is_ws {
-        return handle_websocket_upgrade(
-            &mut req,
-            &mut sender,
-            &parsed,
-            &method_str,
-            &raw_uri,
-            &state,
-        )
-        .await;
-    }
-
-    let origin_uri: Uri = match parsed.path_and_query.parse() {
-        Ok(uri) => uri,
-        Err(_) => {
-            return deny_json(
-                &state,
-                &method_str,
-                &raw_uri,
-                &parsed.host,
-                &EgressBlockReason::MalformedUrl,
-            );
-        }
-    };
-
-    let (parts, body) = req.into_parts();
-    let collected = match body.collect().await {
-        Ok(c) => c.to_bytes(),
-        Err(_) => {
-            return error_json(
-                StatusCode::BAD_REQUEST,
-                "request_body_read_failed",
-                &state,
-                &method_str,
-                &raw_uri,
-                &parsed.host,
-            );
-        }
-    };
 
     let mut out_req_builder = Request::builder().method(parts.method).uri(origin_uri);
     for (name, value) in &parts.headers {
@@ -1104,6 +1224,35 @@ async fn handle_proxy_request(
             );
         }
     };
+
+    let prefix_len = up_bytes.len().min(MAX_EGRESS_RESPONSE_PREFIX_BYTES);
+    let resp_ctx = EgressResponseContext {
+        url: parsed.clone(),
+        status: status.as_u16(),
+        headers: up_headers.clone(),
+        body_prefix: up_bytes.slice(..prefix_len),
+    };
+    match state.hook.on_response(&resp_ctx) {
+        HookDecision::Allow => {}
+        HookDecision::Audit { reason } => {
+            state.audit.record(
+                AuditEvent::new(AuditComponent::Egress, AuditAction::Audit, reason)
+                    .with_method(&method_str)
+                    .with_url(&raw_uri)
+                    .with_host(&parsed.host)
+                    .with_status(status.as_u16()),
+            );
+        }
+        HookDecision::Deny { reason } => {
+            return deny_json(
+                &state,
+                &method_str,
+                &raw_uri,
+                &parsed.host,
+                &EgressBlockReason::HookDenied(reason),
+            );
+        }
+    }
 
     state.audit.record(
         AuditEvent::new(AuditComponent::Egress, AuditAction::Allow, "ok")
@@ -1340,6 +1489,7 @@ async fn handle_connect_request(
     let ctx = EgressConnectContext {
         authority: authority.clone(),
         resolved_addr: validated_addr,
+        headers: req.headers().clone(),
     };
     match state.hook.on_connect(&ctx) {
         HookDecision::Allow => {}
@@ -1421,6 +1571,7 @@ async fn validate_redirect_hop(
     let ctx = EgressRedirectContext {
         source_url: source.clone(),
         target_url: target.clone(),
+        raw_target: raw_target.to_owned(),
         status,
     };
     match state.hook.on_redirect(&ctx) {
@@ -1446,6 +1597,69 @@ async fn validate_redirect_hop(
     Ok(())
 }
 
+enum BodyCollectError {
+    TooLarge,
+    ReadFailed,
+}
+
+async fn collect_bounded_body(
+    mut body: Incoming,
+    max_bytes: usize,
+) -> Result<Bytes, BodyCollectError> {
+    let mut out = Vec::new();
+    while let Some(frame_res) = body.frame().await {
+        let frame = frame_res.map_err(|_| BodyCollectError::ReadFailed)?;
+        if let Ok(data) = frame.into_data() {
+            if out.len().saturating_add(data.len()) > max_bytes {
+                return Err(BodyCollectError::TooLarge);
+            }
+            out.extend_from_slice(&data);
+        }
+    }
+    Ok(Bytes::from(out))
+}
+
+fn payload_too_large_json(
+    state: &EgressState,
+    method: &str,
+    url: &str,
+    host: &str,
+) -> Response<Full<Bytes>> {
+    let code = "request_body_too_large";
+    state.audit.record(
+        AuditEvent::new(AuditComponent::Egress, AuditAction::Block, code)
+            .with_method(method)
+            .with_url(url)
+            .with_host(host)
+            .with_status(StatusCode::PAYLOAD_TOO_LARGE.as_u16()),
+    );
+    let body = json!({
+        "error": "blocked_by_browsesieve",
+        "reason": code,
+    })
+    .to_string();
+    Response::builder()
+        .status(StatusCode::PAYLOAD_TOO_LARGE)
+        .header(http::header::CONTENT_TYPE, "application/json")
+        .header(http::header::CONNECTION, "close")
+        .body(Full::new(Bytes::from(body)))
+        .unwrap_or_else(|_| internal_error_response())
+}
+
+fn redact_url_if_canary_leak(url: &str, reason: &EgressBlockReason) -> String {
+    if matches!(reason, EgressBlockReason::HookDenied(code) if code.starts_with("canary_leak")) {
+        if let Ok(parsed) = parse_http_url(url) {
+            return format!(
+                "{}://{}/<redacted-canary-leak>",
+                parsed.scheme,
+                parsed.host_header_value()
+            );
+        }
+        return "<redacted-canary-leak>".to_owned();
+    }
+    url.to_owned()
+}
+
 fn deny_json(
     state: &EgressState,
     method: &str,
@@ -1454,10 +1668,11 @@ fn deny_json(
     reason: &EgressBlockReason,
 ) -> Response<Full<Bytes>> {
     let code = reason.as_code();
+    let safe_url = redact_url_if_canary_leak(url, reason);
     state.audit.record(
         AuditEvent::new(AuditComponent::Egress, AuditAction::Block, code)
             .with_method(method)
-            .with_url(url)
+            .with_url(safe_url)
             .with_host(host)
             .with_status(StatusCode::FORBIDDEN.as_u16()),
     );

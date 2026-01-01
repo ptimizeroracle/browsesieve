@@ -7,6 +7,10 @@ description = "Deterministic dual-chokepoint Same-Origin Policy & egress firewal
 
 [lints.rust]
 unsafe_code = "forbid"
+unexpected_cfgs = { level = "warn", check-cfg = ['cfg(kani)', 'cfg(vacuity_probe)'] }
+
+[package.metadata.kani.flags]
+default-unwind = "1"
 
 [dependencies]
 bytes = "1.12.2"
