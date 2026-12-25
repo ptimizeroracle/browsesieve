@@ -1,0 +1,24 @@
+# Rust
+/target/
+**/*.rs.bk
+*.pdb
+
+# Node / CLI wrapper
+node_modules/
+npm-debug.log*
+.pnpm-store/
+
+# Python (exploit harness / test scripts)
+.venv/
+__pycache__/
+*.py[cod]
+
+# Artifacts & local logs
+*.log
+*.jsonl
+.env
+.env.*
+
+# OS
+.DS_Store
+Thumbs.db
