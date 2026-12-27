@@ -1,5 +1,7 @@
 # browsesieve
 
+[![CI](https://github.com/ptimizeroracle/browsesieve/actions/workflows/ci.yml/badge.svg)](https://github.com/ptimizeroracle/browsesieve/actions/workflows/ci.yml)
+
 **The Deterministic Same-Origin Policy & Egress Firewall for Browser Agents.**
 
 `browsesieve` is a standalone, `#![forbid(unsafe_code)]`, zero-ML Rust security proxy (`<20 MB` release binary, `<30 MB` distroless Docker sidecar) for autonomous browser agents (`@playwright/mcp`, `browser-use`, `Stagehand`, `Steel`, and raw CDP fleets). It enforces deterministic network, cross-tab taint, canary egress, and covert-DOM hygiene boundaries without GPUs, SaaS APIs, or probabilistic text classifiers.
@@ -103,15 +105,17 @@ In every Compose template, Chromium runs with `network_mode: "service:browsesiev
 ## Verification & Test Commands
 
 ```bash
-# Rust formatting, strict clippy, unit/integration tests, and Kani gate unit tests
+# Rust formatting, strict clippy, default pure-Rust unit/integration tests (no Node/Chromium required), and Kani gate unit tests
 cargo fmt --check
 cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked --lib --tests
 python3 -B -m unittest discover -s tests -p "test_kani_gate.py" -v
 
-# Live offline Chromium E2E suite against compiled target/release/browsesieve
-# (3/3 exploits blocked, 5/5 SPA workflows passing, cli/ wrapper, Docker/CI checks)
-cargo build --release --offline
+# Live offline Chromium E2E tier (requires Node 22 + Playwright Chromium on NODE_PATH)
+cargo test --locked --features live-chromium-e2e --test chromium_playwright_e2e --test m2_firewall_integration
+
+# Full Milestone 3 Chromium E2E, 5-SPA usability, CLI wrapper, and static CI guard suite
+cargo build --release --locked
 node --test tests/m3_e2e_redteam.test.mjs
 
 # Kani 0.68.0 bounded model checking + KaPilot vacuity gate (all 4 taint_engine harnesses)
