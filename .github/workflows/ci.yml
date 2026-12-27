@@ -51,6 +51,7 @@ jobs:
   chromium-e2e:
     name: Live Offline Chromium E2E & CLI Wrapper Suite
     runs-on: ubuntu-24.04
+    timeout-minutes: 10
     needs:
       - rust-lint-unit-and-release
     steps:
@@ -69,7 +70,7 @@ jobs:
       - name: Install Playwright Chromium in isolated temp prefix
         run: |
           mkdir -p /tmp/browsesieve-pw
-          npm --prefix /tmp/browsesieve-pw install --no-save playwright@1.50.1
+          npm --prefix /tmp/browsesieve-pw install --no-save playwright
           /tmp/browsesieve-pw/node_modules/.bin/playwright install --with-deps chromium
       - name: Run live-Chromium Rust E2E tier (feature live-chromium-e2e)
         env:
