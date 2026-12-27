@@ -16,7 +16,7 @@ concurrency:
 jobs:
   rust-lint-unit-and-release:
     name: Rust Lint, Unit Tests, Release Size & Red-Team Self-Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@1.85.0
@@ -50,7 +50,7 @@ jobs:
 
   chromium-e2e:
     name: Live Offline Chromium E2E & CLI Wrapper Suite
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
     needs:
       - rust-lint-unit-and-release
     steps:
